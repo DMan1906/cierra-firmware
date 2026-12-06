@@ -180,6 +180,7 @@ async def ws_speaker_tunnel(websocket: WebSocket, speaker_uuid: str, claim: str 
                     ip=hello_ip,
                     volume=hello_vol,
                     c6_online=msg.get("c6_online"),
+                    tts_mono=bool(msg.get("tts_mono", False)),
                 )
                 hello_claim = str(msg.get("claim_code") or "").strip()
                 if hello_claim:
@@ -355,6 +356,8 @@ async def api_ping_speaker(speaker_id: str, user: dict[str, Any] = Depends(requi
             last_seen=time.time(),
         )
 
+    if speaker:
+        speaker["cloud_connected"] = cierra_bridge.ws_hub.is_connected(speaker["uuid"])
     return {"online": bool(res.get("ack")), "ack": res.get("ack"), "speaker": speaker}
 
 

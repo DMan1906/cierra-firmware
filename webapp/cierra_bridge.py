@@ -28,10 +28,10 @@ except Exception:
 
 AUDIO_SAMPLE_RATE = 24000
 AUDIO_CHANNELS = 2
-CHUNK_BYTES = 1024      # 256 stereo 16-bit frames (~10.67 ms) per LAN UDP datagram
-WS_CHUNK_BYTES = 4096   # 1024 stereo 16-bit frames (~42.67 ms) per Cloud WebSocket frame (4x mai puțin overhead TLS)
-WS_MUSIC_PREROLL = 57344  # ~600 ms burst inițial pentru umplerea rapidă a buffer-ului PSRAM de pe ESP32-S3
-WS_TTS_PREROLL = 294912   # ~3.07 s burst pentru TTS: o propoziție întreagă intră instant în PSRAM fără întreruperi
+CHUNK_BYTES = 1024        # 256 stereo 16-bit frames (~10.67 ms) per LAN UDP datagram
+WS_CHUNK_BYTES = 4096     # 1024 stereo 16-bit frames (~42.67 ms) per Cloud WebSocket frame
+WS_MUSIC_PREROLL = 114688 # ~1.2 s pre-buffer blând pentru muzică YouTube prin Cloud WebSocket
+WS_TTS_PREROLL = 786432   # ~8 s (mono: ~16 s) — tot răspunsul TTS intră complet în PSRAM-ul de 1 MB înainte de redare
 DISCOVER_REQ = b"CIERRA_DISCOVER"
 
 
@@ -73,6 +73,7 @@ class SpeakerConnection:
     ip: str = ""
     volume: int = 100
     c6_online: bool = False
+    tts_mono: bool = False
     connected_at: float = field(default_factory=time.time)
     last_ack: dict[str, Any] | None = None
     ack_event: threading.Event = field(default_factory=threading.Event)
@@ -108,7 +109,15 @@ class SpeakerWsHub:
     def is_connected(self, uuid_str: str | None) -> bool:
         return self.get(uuid_str) is not None
 
-    def update_meta(self, uuid_str: str, *, ip: str | None = None, volume: int | None = None, c6_online: bool | None = None) -> None:
+    def update_meta(
+        self,
+        uuid_str: str,
+        *,
+        ip: str | None = None,
+        volume: int | None = None,
+        c6_online: bool | None = None,
+        tts_mono: bool | None = None,
+    ) -> None:
         conn = self.get(uuid_str)
         if not conn:
             return
@@ -119,6 +128,8 @@ class SpeakerWsHub:
                 conn.volume = volume
             if c6_online is not None:
                 conn.c6_online = c6_online
+            if tts_mono is not None:
+                conn.tts_mono = tts_mono
 
     def notify_ack(self, uuid_str: str, ack_payload: dict[str, Any]) -> None:
         conn = self.get(uuid_str)
@@ -491,7 +502,7 @@ class AudioStreamManager:
 
                     if preroll_left > 0:
                         preroll_left -= usable
-                        time.sleep(0.008)
+                        time.sleep(0.016 if use_ws else 0.008)
                         next_tick = time.perf_counter()
                     else:
                         next_tick += (usable // 4) / float(AUDIO_SAMPLE_RATE)
@@ -534,37 +545,60 @@ class AudioStreamManager:
             with self._tts_lock:
                 self._tts_active.set()
                 time.sleep(0.12)
-                use_ws = ws_hub.is_connected(speaker_uuid)
+                conn = ws_hub.get(speaker_uuid)
+                use_ws = conn is not None
+                use_mono = bool(conn and conn.tts_mono)
                 chunk_size = WS_CHUNK_BYTES if use_ws else CHUNK_BYTES
-                chunk_dt = (chunk_size // 4) / float(AUDIO_SAMPLE_RATE)
-                preroll_budget = WS_TTS_PREROLL if use_ws else (CHUNK_BYTES * 20)
+
+                if use_ws and use_mono:
+                    # Extrage canalul mono (16-bit 24 kHz) -> jumătate din traficul pe Wi-Fi/Internet!
+                    mono_samples = np.frombuffer(clean_pcm, dtype="<i2").reshape(-1, 2)[:, 0].copy()
+                    payload_pcm = mono_samples.tobytes()
+                    bytes_per_frame = 2
+                else:
+                    payload_pcm = clean_pcm
+                    bytes_per_frame = 4
+
+                preroll_budget = (WS_TTS_PREROLL // (4 // bytes_per_frame)) if use_ws else (CHUNK_BYTES * 24)
                 try:
+                    if use_ws:
+                        ws_hub.send_text_sync(
+                            speaker_uuid,
+                            json.dumps({"action": "tts_begin", "channels": 1 if use_mono else 2}, separators=(",", ":")),
+                            timeout=1.0,
+                        )
                     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-                        usable = len(clean_pcm) & ~3
+                        usable = len(payload_pcm) - (len(payload_pcm) % bytes_per_frame)
                         sent_bytes = 0
                         next_tick = time.perf_counter()
                         for off in range(0, usable, chunk_size):
-                            pkt = clean_pcm[off : off + chunk_size]
+                            pkt = payload_pcm[off : off + chunk_size]
                             if not self._send_audio_chunk(sock, speaker_uuid, ip, audio_port, pkt):
                                 break
                             sent_bytes += len(pkt)
                             if sent_bytes <= preroll_budget:
-                                # Umple rapid (~5x viteza de redare) buffer-ul PSRAM fără a sufoca TLS-ul ESP32
-                                time.sleep(0.008)
+                                # Ritm blând (~270 KB/s, fără congestie Wi-Fi/TCP) — descarcă complet în PSRAM!
+                                time.sleep(0.014 if use_ws else 0.009)
                                 next_tick = time.perf_counter()
                             else:
-                                next_tick += (len(pkt) // 4) / float(AUDIO_SAMPLE_RATE)
+                                next_tick += (len(pkt) // bytes_per_frame) / float(AUDIO_SAMPLE_RATE)
                                 sleep_s = next_tick - time.perf_counter()
                                 if sleep_s > 0:
                                     time.sleep(sleep_s)
                                 elif sleep_s < -0.25:
                                     next_tick = time.perf_counter()
-                        # Mic tail de liniște (160 ms) pentru oprire curată
+                        # Mic tail de liniște pentru oprire curată
                         silence = b"\x00" * chunk_size
-                        for _ in range(4 if use_ws else 12):
+                        for _ in range(2 if use_ws else 8):
                             self._send_audio_chunk(sock, speaker_uuid, ip, audio_port, silence)
-                            time.sleep(0.005)
+                            time.sleep(0.008)
                 finally:
+                    if use_ws:
+                        ws_hub.send_text_sync(
+                            speaker_uuid,
+                            json.dumps({"action": "tts_end"}, separators=(",", ":")),
+                            timeout=1.0,
+                        )
                     self._tts_active.clear()
 
         threading.Thread(target=_worker, daemon=True, name="CierraTtsStream").start()

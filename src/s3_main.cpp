@@ -48,11 +48,11 @@ constexpr int32_t  PWM_MAX_AMP  = 500;   // Rezoluție completă 10-bit (după a
 constexpr uint32_t SAMPLE_RATE  = 24000; // Streaming UDP/WSS: 24 kHz stereo 16-bit
 constexpr uint32_t TONE_FADE_MS = 5;     // Rampă fade-in/fade-out 5 ms anti-clic
 
-// --- STAGE 1: RING BUFFER MARE ÎN PSRAM (512 KB = ~5.46 secunde la 24 kHz stereo 16-bit) ---
-constexpr uint32_t RING_SIZE_PSRAM       = 524288; // 512 KB în PSRAM (absoarbe complet jitter-ul Internet/Dokploy)
-constexpr uint32_t RING_SIZE_FALLBACK    = 65536;  // 64 KB fallback în RAM intern
-constexpr uint32_t START_THRESHOLD_CLOUD = 36864;  // ~384 ms pre-buffer pentru Cloud WebSocket (wss://)
-constexpr uint32_t START_THRESHOLD_UDP   = 12288;  // ~128 ms pre-buffer pentru LAN UDP (stream_to_cierra.py)
+// --- STAGE 1: RING BUFFER MARE ÎN PSRAM (1 MB = ~10.9 secunde la 24 kHz stereo 16-bit) ---
+constexpr uint32_t RING_SIZE_PSRAM       = 1048576; // 1 MB în PSRAM (8 MB disponibili) — absoarbe orice jitter Internet/Wi-Fi
+constexpr uint32_t RING_SIZE_FALLBACK    = 65536;   // 64 KB fallback în RAM intern
+constexpr uint32_t START_THRESHOLD_CLOUD = 98304;   // ~1.02 s pre-buffer pentru muzică YouTube prin Cloud WebSocket (wss://)
+constexpr uint32_t START_THRESHOLD_UDP   = 16384;   // ~170 ms pre-buffer pentru LAN UDP (stream_to_cierra.py)
 
 uint8_t*          ringBuf            = nullptr;
 uint32_t          ringSize           = 0;
@@ -61,6 +61,10 @@ volatile uint32_t writePos           = 0;
 volatile uint32_t readPos            = 0;
 volatile uint32_t lastAudioRxMs      = 0;
 volatile bool     lastAudioFromCloud = false;
+volatile bool     ttsHolding         = false;
+volatile bool     ttsMonoMode        = false;
+volatile bool     ttsReadyToPlay     = false;
+volatile uint32_t ttsHoldSinceMs     = 0;
 
 // --- STAGE 2: FIFO MIC ÎN SRAM INTERN + TIMER HARDWARE EXACT 24.000 Hz (ZERO JITTER) ---
 constexpr uint32_t ISR_FIFO_FRAMES = 1024; // 1024 frame-uri stereo (~42.67 ms) exclusiv în DRAM intern
@@ -268,44 +272,13 @@ static inline uint32_t ringFreeBytes() {
   return (ringSize > 0) ? (ringSize - (writePos - readPos)) : 0;
 }
 
-// Buffer rezidual 0..3 bytes pentru a păstra alinierea stereo 16-bit (4 B/frame) la fragmente WebSocket
+// Buffer rezidual 0..3 bytes pentru a păstra alinierea stereo/mono 16-bit la fragmente WebSocket
 static uint8_t wsPcmCarry[4] = {0, 0, 0, 0};
 static size_t  wsPcmCarryLen = 0;
 
-// --- RING BUFFER & WEBSOCKET HELPERS ---
-void enqueueAudioPcm(const uint8_t* data, size_t len, bool fromCloud) {
-  if (!ringBuf || ringSize == 0 || !data || len == 0) return;
-
-  lastAudioRxMs = millis();
-  lastAudioFromCloud = fromCloud;
-
-  if (fromCloud) {
-    // Reasamblează orice rest 1..3 bytes din frame-ul WebSocket anterior
-    if (wsPcmCarryLen > 0) {
-      size_t need = 4 - wsPcmCarryLen;
-      if (len < need) {
-        memcpy(wsPcmCarry + wsPcmCarryLen, data, len);
-        wsPcmCarryLen += len;
-        return;
-      }
-      memcpy(wsPcmCarry + wsPcmCarryLen, data, need);
-      wsPcmCarryLen = 0;
-      enqueueAudioPcm(wsPcmCarry, 4, false);
-      lastAudioFromCloud = true;
-      data += need;
-      len -= need;
-    }
-    size_t rem = len & 3U;
-    if (rem > 0) {
-      memcpy(wsPcmCarry, data + (len - rem), rem);
-      wsPcmCarryLen = rem;
-      len -= rem;
-    }
-    if (len == 0) return;
-  } else {
-    len &= ~3U;
-    if (len == 0) return;
-  }
+static void writeRingAligned(const uint8_t* data, size_t len) {
+  len &= ~3U;
+  if (len == 0) return;
 
   uint32_t used = writePos - readPos;
   if ((ringSize - used) >= (uint32_t)len) {
@@ -323,6 +296,77 @@ void enqueueAudioPcm(const uint8_t* data, size_t len, bool fromCloud) {
   } else {
     udpBytesDrop += (uint32_t)len;
   }
+}
+
+// --- RING BUFFER & WEBSOCKET HELPERS ---
+void enqueueAudioPcm(const uint8_t* data, size_t len, bool fromCloud) {
+  if (!ringBuf || ringSize == 0 || !data || len == 0) return;
+
+  lastAudioRxMs = millis();
+  lastAudioFromCloud = fromCloud;
+
+  if (fromCloud && ttsMonoMode) {
+    // Expandare mono 16-bit (2 B/sample -> 4 B/frame stereo L=R): jumătate din traficul de rețea!
+    uint8_t stereoOut[1024];
+    size_t outPos = 0;
+    size_t i = 0;
+
+    if (wsPcmCarryLen == 1) {
+      uint8_t b0 = wsPcmCarry[0];
+      uint8_t b1 = data[0];
+      wsPcmCarryLen = 0;
+      i = 1;
+      stereoOut[0] = b0; stereoOut[1] = b1;
+      stereoOut[2] = b0; stereoOut[3] = b1;
+      outPos = 4;
+    }
+
+    while (i + 1 < len) {
+      uint8_t b0 = data[i];
+      uint8_t b1 = data[i + 1];
+      stereoOut[outPos++] = b0;
+      stereoOut[outPos++] = b1;
+      stereoOut[outPos++] = b0;
+      stereoOut[outPos++] = b1;
+      i += 2;
+      if (outPos >= sizeof(stereoOut)) {
+        writeRingAligned(stereoOut, outPos);
+        outPos = 0;
+      }
+    }
+    if (outPos > 0) writeRingAligned(stereoOut, outPos);
+    if (i < len) {
+      wsPcmCarry[0] = data[i];
+      wsPcmCarryLen = 1;
+    }
+    return;
+  }
+
+  if (fromCloud) {
+    // Reasamblează orice rest 1..3 bytes din frame-ul WebSocket stereo anterior
+    if (wsPcmCarryLen > 0) {
+      size_t need = 4 - wsPcmCarryLen;
+      if (len < need) {
+        memcpy(wsPcmCarry + wsPcmCarryLen, data, len);
+        wsPcmCarryLen += len;
+        return;
+      }
+      memcpy(wsPcmCarry + wsPcmCarryLen, data, need);
+      wsPcmCarryLen = 0;
+      writeRingAligned(wsPcmCarry, 4);
+      data += need;
+      len -= need;
+    }
+    size_t rem = len & 3U;
+    if (rem > 0) {
+      memcpy(wsPcmCarry, data + (len - rem), rem);
+      wsPcmCarryLen = rem;
+      len -= rem;
+    }
+    if (len == 0) return;
+  }
+
+  writeRingAligned(data, len);
 }
 
 bool wsSendFrame(uint8_t opcode, const uint8_t* payload, size_t len) {
@@ -386,6 +430,8 @@ void wsDisconnect(const char* reason = nullptr) {
   if (wsClient) wsClient->stop();
   cloudWsConnected = false;
   wsPcmCarryLen = 0;
+  ttsHolding = false;
+  ttsMonoMode = false;
 }
 
 // --- TRIMITERE COMANDĂ JSON CĂTRE XIAO C6 PRIN UART ---
@@ -661,9 +707,24 @@ void audioTask(void* pvParameters) {
 
     uint32_t available = ringUsedBytes();
     if (!playingStream) {
+      // Dacă descărcăm un clip TTS în PSRAM, așteptăm până sosește tot (tts_end) — ZERO întreruperi!
+      if (ttsHolding) {
+        bool bufferNearlyFull = (ringSize > 0) && (available >= (ringSize * 3U) / 4U);
+        bool holdTimedOut = (millis() - ttsHoldSinceMs) > 6000;
+        bool rxStalled = (available >= 1024) && ((millis() - lastAudioRxMs) > 1200);
+        if (bufferNearlyFull || holdTimedOut || rxStalled) {
+          ttsHolding = false;
+        } else {
+          vTaskDelay(pdMS_TO_TICKS(5));
+          continue;
+        }
+      }
+
       uint32_t thresh = lastAudioFromCloud ? START_THRESHOLD_CLOUD : START_THRESHOLD_UDP;
-      bool shortClipFlush = (available >= 1024) && ((millis() - lastAudioRxMs) >= 250);
-      if (available >= thresh || shortClipFlush) {
+      bool shortClipFlush = (available >= 1024) && ((millis() - lastAudioRxMs) >= 300);
+      bool ttsDoneFlush = ttsReadyToPlay && (available >= 4);
+      if (available >= thresh || shortClipFlush || ttsDoneFlush) {
+        ttsReadyToPlay = false;
         playingStream = true;
         isPlayingUdp = true;
       } else {
@@ -975,6 +1036,24 @@ void handleJsonCommand(const JsonDocument& doc, JsonDocument* ackOut = nullptr) 
   }
 
   if (action[0] == '\0') return;
+
+  // Control streaming TTS (descărcare completă în PSRAM înainte de redare -> zero pauze!)
+  if (strcmp(action, "tts_begin") == 0) {
+    ttsMonoMode = ((doc["channels"] | 2) == 1);
+    wsPcmCarryLen = 0;
+    ttsReadyToPlay = false;
+    ttsHoldSinceMs = millis();
+    ttsHolding = true;
+    return;
+  }
+  if (strcmp(action, "tts_end") == 0) {
+    ttsMonoMode = false;
+    wsPcmCarryLen = 0;
+    ttsHolding = false;
+    ttsReadyToPlay = true;
+    return;
+  }
+
   Serial.printf("[CMD] Acțiune primită: %s\n", action);
 
   if (ackOut) {
@@ -1229,6 +1308,7 @@ void pollCloudWebSocket() {
     hello["ip"] = WiFi.localIP().toString();
     hello["volume"] = (int)volumePercent;
     hello["c6_online"] = c6Online;
+    hello["tts_mono"] = true;
     if (!cfg.claimCode.isEmpty()) hello["claim_code"] = cfg.claimCode;
     char out[320];
     serializeJson(hello, out, sizeof(out));
