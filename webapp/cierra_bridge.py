@@ -74,6 +74,9 @@ class SpeakerConnection:
     volume: int = 100
     c6_online: bool = False
     tts_mono: bool = False
+    adpcm: bool = False
+    buf_ms: int = 0
+    buf_updated_at: float = 0.0
     connected_at: float = field(default_factory=time.time)
     last_ack: dict[str, Any] | None = None
     ack_event: threading.Event = field(default_factory=threading.Event)
@@ -117,6 +120,7 @@ class SpeakerWsHub:
         volume: int | None = None,
         c6_online: bool | None = None,
         tts_mono: bool | None = None,
+        adpcm: bool | None = None,
     ) -> None:
         conn = self.get(uuid_str)
         if not conn:
@@ -130,6 +134,16 @@ class SpeakerWsHub:
                 conn.c6_online = c6_online
             if tts_mono is not None:
                 conn.tts_mono = tts_mono
+            if adpcm is not None:
+                conn.adpcm = adpcm
+
+    def update_buffer_ms(self, uuid_str: str, buf_ms: int) -> None:
+        conn = self.get(uuid_str)
+        if not conn:
+            return
+        with self._lock:
+            conn.buf_ms = max(0, int(buf_ms))
+            conn.buf_updated_at = time.monotonic()
 
     def notify_ack(self, uuid_str: str, ack_payload: dict[str, Any]) -> None:
         conn = self.get(uuid_str)
@@ -322,6 +336,7 @@ class AudioStreamManager:
         self._tts_active = threading.Event()
         self._music_thread: threading.Thread | None = None
         self._ffmpeg_proc: subprocess.Popen | None = None
+        self._active_speaker: dict[str, Any] | None = None
         self._track: dict[str, Any] | None = None
         self._started_at: float = 0.0
         self._gain: float = 1.0
@@ -344,6 +359,24 @@ class AudioStreamManager:
                 "error": self._last_error,
             }
 
+    @staticmethod
+    def _send_audio_stop_now(speaker: dict[str, Any] | None) -> None:
+        """Immediately flush ESP32-S3 PSRAM & ISR buffers so Stop/Pause reacts in <50 ms."""
+        if not speaker:
+            return
+        uuid_str = speaker.get("uuid", "")
+        if uuid_str and ws_hub.is_connected(uuid_str):
+            ws_hub.send_text_sync(uuid_str, '{"action":"audio_stop"}', timeout=0.4)
+            return
+        ip = (speaker.get("ip") or "").strip()
+        cmd_port = int(speaker.get("cmd_port", 4445))
+        if ip and ip != "cloud-ws":
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                    sock.sendto(b'{"action":"audio_stop"}', (ip, cmd_port))
+            except OSError:
+                pass
+
     def stop(self) -> None:
         self._stop_event.set()
         self._pause_event.clear()
@@ -351,17 +384,17 @@ class AudioStreamManager:
             proc = self._ffmpeg_proc
             self._ffmpeg_proc = None
             thread = self._music_thread
+            sp = self._active_speaker
+        # Oprește instant redarea pe boxă (golește buffer-ul PSRAM în <50 ms)
+        self._send_audio_stop_now(sp)
         if proc is not None:
             try:
-                proc.terminate()
-                proc.wait(timeout=1.0)
+                proc.kill()
+                proc.wait(timeout=0.5)
             except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+                pass
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-            thread.join(timeout=1.5)
+            thread.join(timeout=0.8)
         with self._lock:
             self._music_thread = None
             self._track = None
@@ -369,6 +402,9 @@ class AudioStreamManager:
 
     def pause(self) -> None:
         self._pause_event.set()
+        with self._lock:
+            sp = self._active_speaker
+        self._send_audio_stop_now(sp)
 
     def resume(self) -> None:
         self._pause_event.clear()
@@ -387,6 +423,7 @@ class AudioStreamManager:
         ip = (speaker.get("ip") or "").strip()
         audio_port = int(speaker.get("audio_port", 4444))
         with self._lock:
+            self._active_speaker = dict(speaker)
             self._track = track_info
             self._started_at = time.time()
             self._last_error = ""
@@ -436,6 +473,26 @@ class AudioStreamManager:
             return True
         return False
 
+    @staticmethod
+    def _skip_wav_header(stream) -> bool:
+        """Advance an FFmpeg WAV stdout pipe past the 'data' chunk header so aligned ADPCM blocks follow."""
+        riff = AudioStreamManager._read_exact(stream, 12)
+        if len(riff) < 12 or riff[:4] != b"RIFF" or riff[8:12] != b"WAVE":
+            return False
+        while True:
+            ch = AudioStreamManager._read_exact(stream, 8)
+            if len(ch) < 8:
+                return False
+            cid = ch[:4]
+            csz = int.from_bytes(ch[4:8], "little")
+            if cid == b"data":
+                return True
+            skip = csz + (csz & 1)
+            if skip > 65536:
+                return False
+            if len(AudioStreamManager._read_exact(stream, skip)) < skip:
+                return False
+
     def _stream_worker(
         self,
         speaker_uuid: str,
@@ -451,17 +508,13 @@ class AudioStreamManager:
                 self._last_error = str(exc)
             return
 
-        cmd = [
-            ffmpeg_exe,
-            "-loglevel",
-            "error",
-            "-reconnect",
-            "1",
-            "-reconnect_streamed",
-            "1",
-            "-reconnect_delay_max",
-            "5",
-        ]
+        conn = ws_hub.get(speaker_uuid)
+        use_ws = conn is not None
+        use_adpcm = bool(conn and conn.adpcm)
+
+        cmd = [ffmpeg_exe, "-loglevel", "error"]
+        if stream_url.startswith(("http://", "https://")):
+            cmd.extend(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"])
         if http_headers:
             ua = http_headers.get("User-Agent") or http_headers.get("user-agent")
             if ua:
@@ -473,20 +526,13 @@ class AudioStreamManager:
             ]
             if extra_lines:
                 cmd.extend(["-headers", "\r\n".join(extra_lines) + "\r\n"])
-        cmd.extend(
-            [
-                "-i",
-                stream_url,
-                "-vn",
-                "-f",
-                "s16le",
-                "-ar",
-                str(AUDIO_SAMPLE_RATE),
-                "-ac",
-                str(AUDIO_CHANNELS),
-                "pipe:1",
-            ]
-        )
+        cmd.extend(["-i", stream_url, "-vn", "-ar", str(AUDIO_SAMPLE_RATE), "-ac", str(AUDIO_CHANNELS)])
+        if use_adpcm:
+            # 24 kHz Stereo IMA ADPCM (1024 B/bloc = 1017 frame-uri = 42.375 ms -> doar 193 kbps, 4x mai ușor!)
+            cmd.extend(["-c:a", "adpcm_ima_wav", "-block_size", "1024", "-f", "wav", "pipe:1"])
+        else:
+            cmd.extend(["-f", "s16le", "pipe:1"])
+
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
             proc = subprocess.Popen(
@@ -505,41 +551,93 @@ class AudioStreamManager:
 
         total_sent = 0
         try:
+            assert proc.stdout is not None
+            if use_adpcm and not self._skip_wav_header(proc.stdout):
+                if proc.stderr is not None:
+                    err_txt = proc.stderr.read().decode("utf-8", errors="ignore").strip()
+                    if err_txt:
+                        with self._lock:
+                            self._last_error = f"FFmpeg: {err_txt[:220]}"
+                return
+
+            if use_ws:
+                codec_name = "adpcm_ima" if use_adpcm else "pcm16"
+                ws_hub.send_text_sync(
+                    speaker_uuid,
+                    json.dumps({"action": "stream_begin", "codec": codec_name}, separators=(",", ":")),
+                    timeout=1.0,
+                )
+                ws_hub.update_buffer_ms(speaker_uuid, 0)
+
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-                use_ws = ws_hub.is_connected(speaker_uuid)
                 chunk_size = WS_CHUNK_BYTES if use_ws else CHUNK_BYTES
-                preroll_left = WS_MUSIC_PREROLL if use_ws else (CHUNK_BYTES * 16)
+                # ADPCM: 4096 B = 4 blocuri × 1017 frame-uri = 169.5 ms; 18 cadre (~72 KB) = 3.05 s pre-buffer!
+                preroll_left = (WS_CHUNK_BYTES * 18) if use_adpcm else (WS_MUSIC_PREROLL if use_ws else (CHUNK_BYTES * 16))
+                was_paused = False
                 next_tick = time.perf_counter()
-                assert proc.stdout is not None
+
                 while not self._stop_event.is_set():
                     if self._pause_event.is_set() or self._tts_active.is_set():
-                        time.sleep(0.05)
-                        preroll_left = WS_MUSIC_PREROLL if ws_hub.is_connected(speaker_uuid) else (CHUNK_BYTES * 16)
+                        was_paused = True
+                        self._stop_event.wait(0.05)
                         next_tick = time.perf_counter()
                         continue
+
+                    if was_paused:
+                        was_paused = False
+                        if use_ws:
+                            codec_name = "adpcm_ima" if use_adpcm else "pcm16"
+                            ws_hub.send_text_sync(
+                                speaker_uuid,
+                                json.dumps({"action": "stream_begin", "codec": codec_name}, separators=(",", ":")),
+                                timeout=1.0,
+                            )
+                            ws_hub.update_buffer_ms(speaker_uuid, 0)
+                        preroll_left = (WS_CHUNK_BYTES * 18) if use_adpcm else (WS_MUSIC_PREROLL if use_ws else (CHUNK_BYTES * 16))
+                        next_tick = time.perf_counter()
 
                     data = self._read_exact(proc.stdout, chunk_size)
                     if not data:
                         break
-                    usable = len(data) & ~3
+                    if use_adpcm:
+                        usable = len(data) - (len(data) % 1024)
+                    else:
+                        usable = len(data) & ~3
                     if usable == 0:
                         continue
 
-                    packet = self._scale_pcm(data[:usable])
-                    self._send_audio_chunk(sock, speaker_uuid, ip, audio_port, packet)
+                    packet = data[:usable] if use_adpcm else self._scale_pcm(data[:usable])
+                    if not self._send_audio_chunk(sock, speaker_uuid, ip, audio_port, packet):
+                        break
                     total_sent += usable
 
                     if preroll_left > 0:
                         preroll_left -= usable
-                        time.sleep(0.016 if use_ws else 0.008)
+                        self._stop_event.wait(0.014 if use_ws else 0.008)
                         next_tick = time.perf_counter()
                     else:
-                        next_tick += (usable // 4) / float(AUDIO_SAMPLE_RATE)
+                        if use_adpcm:
+                            blocks = usable // 1024
+                            frame_dur = (blocks * 1017) / float(AUDIO_SAMPLE_RATE)
+                        else:
+                            frame_dur = (usable // 4) / float(AUDIO_SAMPLE_RATE)
+
+                        # Flow control în buclă închisă după telemetria buf_ms de la ESP32-S3 (țintă: ~3.5 s în PSRAM)
+                        rate_scale = 0.99
+                        c_now = ws_hub.get(speaker_uuid) if use_ws else None
+                        if c_now and (time.monotonic() - c_now.buf_updated_at) < 3.0:
+                            if c_now.buf_ms < 2500:
+                                rate_scale = 0.72  # Reumple rapid la 3.5 s
+                            elif c_now.buf_ms > 5500:
+                                rate_scale = 1.28  # Încetinește ușor ca să nu dea pe-afară
+
+                        next_tick += frame_dur * rate_scale
                         sleep_s = next_tick - time.perf_counter()
                         if sleep_s > 0:
-                            time.sleep(sleep_s)
-                        elif sleep_s < -0.25:
+                            self._stop_event.wait(sleep_s)
+                        elif sleep_s < -0.5:
                             next_tick = time.perf_counter()
+
             if total_sent == 0 and not self._stop_event.is_set() and proc.stderr is not None:
                 err_txt = proc.stderr.read().decode("utf-8", errors="ignore").strip()
                 if err_txt:

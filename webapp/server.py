@@ -181,6 +181,7 @@ async def ws_speaker_tunnel(websocket: WebSocket, speaker_uuid: str, claim: str 
                     volume=hello_vol,
                     c6_online=msg.get("c6_online"),
                     tts_mono=bool(msg.get("tts_mono", False)),
+                    adpcm=bool(msg.get("adpcm", False)),
                 )
                 hello_claim = str(msg.get("claim_code") or "").strip()
                 if hello_claim:
@@ -201,6 +202,8 @@ async def ws_speaker_tunnel(websocket: WebSocket, speaker_uuid: str, claim: str 
                         volume=hello_vol,
                         last_seen=time.time(),
                     )
+            elif msg.get("type") == "buf":
+                cierra_bridge.ws_hub.update_buffer_ms(clean_uuid, int(msg.get("ms", 0)))
             elif "ok" in msg:
                 cierra_bridge.ws_hub.notify_ack(clean_uuid, msg)
             elif msg.get("event") == "state" and msg.get("device"):

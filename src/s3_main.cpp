@@ -51,20 +51,27 @@ constexpr uint32_t TONE_FADE_MS = 5;     // Rampă fade-in/fade-out 5 ms anti-cl
 // --- STAGE 1: RING BUFFER MARE ÎN PSRAM (1 MB = ~10.9 secunde la 24 kHz stereo 16-bit) ---
 constexpr uint32_t RING_SIZE_PSRAM       = 1048576; // 1 MB în PSRAM (8 MB disponibili) — absoarbe orice jitter Internet/Wi-Fi
 constexpr uint32_t RING_SIZE_FALLBACK    = 65536;   // 64 KB fallback în RAM intern
-constexpr uint32_t START_THRESHOLD_CLOUD = 98304;   // ~1.02 s pre-buffer pentru muzică YouTube prin Cloud WebSocket (wss://)
+constexpr uint32_t START_THRESHOLD_CLOUD = 147456;  // ~1.53 s pre-buffer stereo (cu ADPCM 4x se descarcă în ~0.18 s!)
 constexpr uint32_t START_THRESHOLD_UDP   = 16384;   // ~170 ms pre-buffer pentru LAN UDP (stream_to_cierra.py)
 
-uint8_t*          ringBuf            = nullptr;
-uint32_t          ringSize           = 0;
-uint32_t          ringMask           = 0;
-volatile uint32_t writePos           = 0;
-volatile uint32_t readPos            = 0;
-volatile uint32_t lastAudioRxMs      = 0;
-volatile bool     lastAudioFromCloud = false;
-volatile bool     ttsHolding         = false;
-volatile bool     ttsMonoMode        = false;
-volatile bool     ttsReadyToPlay     = false;
-volatile uint32_t ttsHoldSinceMs     = 0;
+enum StreamCodec : uint8_t {
+  CODEC_PCM16_STEREO     = 0,
+  CODEC_PCM16_MONO       = 1,
+  CODEC_ADPCM_IMA_STEREO = 2,
+};
+
+uint8_t*             ringBuf            = nullptr;
+uint32_t             ringSize           = 0;
+uint32_t             ringMask           = 0;
+volatile uint32_t    writePos           = 0;
+volatile uint32_t    readPos            = 0;
+volatile uint32_t    lastAudioRxMs      = 0;
+volatile bool        lastAudioFromCloud = false;
+volatile bool        ttsHolding         = false;
+volatile bool        ttsReadyToPlay     = false;
+volatile uint32_t    ttsHoldSinceMs     = 0;
+volatile uint32_t    audioFlushGen      = 0;
+volatile StreamCodec cloudStreamCodec   = CODEC_PCM16_STEREO;
 
 // --- STAGE 2: FIFO MIC ÎN SRAM INTERN + TIMER HARDWARE EXACT 24.000 Hz (ZERO JITTER) ---
 constexpr uint32_t ISR_FIFO_FRAMES = 1024; // 1024 frame-uri stereo (~42.67 ms) exclusiv în DRAM intern
@@ -272,9 +279,41 @@ static inline uint32_t ringFreeBytes() {
   return (ringSize > 0) ? (ringSize - (writePos - readPos)) : 0;
 }
 
-// Buffer rezidual 0..3 bytes pentru a păstra alinierea stereo/mono 16-bit la fragmente WebSocket
-static uint8_t wsPcmCarry[4] = {0, 0, 0, 0};
-static size_t  wsPcmCarryLen = 0;
+// Buffer rezidual 0..3 bytes pentru PCM și bloc 1024 B pentru decodorul IMA ADPCM stereo (compresie 4x)
+static uint8_t wsPcmCarry[4]       = {0, 0, 0, 0};
+static size_t  wsPcmCarryLen       = 0;
+static uint8_t adpcmBlockBuf[1024];
+static size_t  adpcmBlockFill      = 0;
+
+static const int8_t IMA_IDX_TABLE[16] = {
+  -1, -1, -1, -1, 2, 4, 6, 8,
+  -1, -1, -1, -1, 2, 4, 6, 8
+};
+
+static const int16_t IMA_STEP_TABLE[89] = {
+  7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+  50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230,
+  253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963,
+  1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327,
+  3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487,
+  12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
+};
+
+static inline int16_t imaStepNibble(uint8_t nib, int32_t& pred, int32_t& idx) {
+  int32_t step = IMA_STEP_TABLE[idx];
+  int32_t diff = step >> 3;
+  if (nib & 1U) diff += step >> 2;
+  if (nib & 2U) diff += step >> 1;
+  if (nib & 4U) diff += step;
+  if (nib & 8U) pred -= diff;
+  else pred += diff;
+  if (pred > 32767) pred = 32767;
+  else if (pred < -32768) pred = -32768;
+  idx += IMA_IDX_TABLE[nib & 0x0FU];
+  if (idx < 0) idx = 0;
+  else if (idx > 88) idx = 88;
+  return (int16_t)pred;
+}
 
 static void writeRingAligned(const uint8_t* data, size_t len) {
   len &= ~3U;
@@ -298,6 +337,55 @@ static void writeRingAligned(const uint8_t* data, size_t len) {
   }
 }
 
+// Decodare bloc Microsoft IMA ADPCM stereo (1024 B -> 1017 frame-uri stereo = 4068 B PCM în ~0.15 ms)
+static void decodeImaAdpcmStereoBlock(const uint8_t* blk, size_t blkLen) {
+  if (blkLen < 16) return;
+  int16_t pL16 = 0, pR16 = 0;
+  memcpy(&pL16, blk + 0, 2);
+  memcpy(&pR16, blk + 4, 2);
+  int32_t predL = pL16;
+  int32_t predR = pR16;
+  int32_t idxL = blk[2];
+  int32_t idxR = blk[6];
+  if (idxL > 88) idxL = 88;
+  if (idxR > 88) idxR = 88;
+
+  static int16_t pcmOut[2048]; // 1024 frame-uri stereo (4096 bytes)
+  size_t outSamples = 0;
+  pcmOut[outSamples++] = (int16_t)predL;
+  pcmOut[outSamples++] = (int16_t)predR;
+
+  for (size_t g = 8; g + 8 <= blkLen; g += 8) {
+    int16_t ls[8];
+    int16_t rs[8];
+    for (int k = 0; k < 4; k++) {
+      uint8_t bL = blk[g + k];
+      ls[k * 2]     = imaStepNibble(bL & 0x0FU, predL, idxL);
+      ls[k * 2 + 1] = imaStepNibble((bL >> 4) & 0x0FU, predL, idxL);
+      uint8_t bR = blk[g + 4 + k];
+      rs[k * 2]     = imaStepNibble(bR & 0x0FU, predR, idxR);
+      rs[k * 2 + 1] = imaStepNibble((bR >> 4) & 0x0FU, predR, idxR);
+    }
+    for (int k = 0; k < 8; k++) {
+      pcmOut[outSamples++] = ls[k];
+      pcmOut[outSamples++] = rs[k];
+    }
+  }
+  writeRingAligned((const uint8_t*)pcmOut, outSamples * sizeof(int16_t));
+}
+
+void flushAudioBuffersNow() {
+  ttsHolding = false;
+  ttsReadyToPlay = false;
+  isPlayingUdp = false;
+  wsPcmCarryLen = 0;
+  adpcmBlockFill = 0;
+  readPos = writePos;
+  isrReadFrame = isrWriteFrame;
+  __sync_synchronize();
+  audioFlushGen = audioFlushGen + 1;
+}
+
 // --- RING BUFFER & WEBSOCKET HELPERS ---
 void enqueueAudioPcm(const uint8_t* data, size_t len, bool fromCloud) {
   if (!ringBuf || ringSize == 0 || !data || len == 0) return;
@@ -305,7 +393,23 @@ void enqueueAudioPcm(const uint8_t* data, size_t len, bool fromCloud) {
   lastAudioRxMs = millis();
   lastAudioFromCloud = fromCloud;
 
-  if (fromCloud && ttsMonoMode) {
+  if (fromCloud && cloudStreamCodec == CODEC_ADPCM_IMA_STEREO) {
+    size_t pos = 0;
+    while (pos < len) {
+      size_t take = 1024 - adpcmBlockFill;
+      if (take > (len - pos)) take = len - pos;
+      memcpy(adpcmBlockBuf + adpcmBlockFill, data + pos, take);
+      adpcmBlockFill += take;
+      pos += take;
+      if (adpcmBlockFill == 1024) {
+        decodeImaAdpcmStereoBlock(adpcmBlockBuf, 1024);
+        adpcmBlockFill = 0;
+      }
+    }
+    return;
+  }
+
+  if (fromCloud && cloudStreamCodec == CODEC_PCM16_MONO) {
     // Expandare mono 16-bit (2 B/sample -> 4 B/frame stereo L=R): jumătate din traficul de rețea!
     uint8_t stereoOut[1024];
     size_t outPos = 0;
@@ -430,8 +534,9 @@ void wsDisconnect(const char* reason = nullptr) {
   if (wsClient) wsClient->stop();
   cloudWsConnected = false;
   wsPcmCarryLen = 0;
+  adpcmBlockFill = 0;
   ttsHolding = false;
-  ttsMonoMode = false;
+  cloudStreamCodec = CODEC_PCM16_STEREO;
 }
 
 // --- TRIMITERE COMANDĂ JSON CĂTRE XIAO C6 PRIN UART ---
@@ -665,9 +770,19 @@ void audioTask(void* pvParameters) {
 
   bool playingStream = false;
   uint32_t lastDiagMs = 0;
+  uint32_t seenFlushGen = audioFlushGen;
 
   for (;;) {
     isrAmpCache = currentAmplitude();
+
+    uint32_t curGen = audioFlushGen;
+    if (curGen != seenFlushGen) {
+      seenFlushGen = curGen;
+      playingStream = false;
+      isPlayingUdp = false;
+      isrReadFrame = isrWriteFrame;
+      continue;
+    }
 
     if (pendingWavFlag) {
       pendingWavFlag = false;
@@ -1037,18 +1152,33 @@ void handleJsonCommand(const JsonDocument& doc, JsonDocument* ackOut = nullptr) 
 
   if (action[0] == '\0') return;
 
-  // Control streaming TTS (descărcare completă în PSRAM înainte de redare -> zero pauze!)
+  // Control oprire/pauză instant (<50 ms) și mod codec stream (ADPCM 4x / TTS mono)
+  if (strcmp(action, "audio_stop") == 0 || strcmp(action, "audio_pause") == 0) {
+    flushAudioBuffersNow();
+    cloudStreamCodec = CODEC_PCM16_STEREO;
+    return;
+  }
+  if (strcmp(action, "stream_begin") == 0) {
+    flushAudioBuffersNow();
+    const char* codec = doc["codec"] | "pcm16";
+    if (strcmp(codec, "adpcm_ima") == 0) cloudStreamCodec = CODEC_ADPCM_IMA_STEREO;
+    else if (strcmp(codec, "pcm_mono") == 0) cloudStreamCodec = CODEC_PCM16_MONO;
+    else cloudStreamCodec = CODEC_PCM16_STEREO;
+    return;
+  }
   if (strcmp(action, "tts_begin") == 0) {
-    ttsMonoMode = ((doc["channels"] | 2) == 1);
+    cloudStreamCodec = ((doc["channels"] | 2) == 1) ? CODEC_PCM16_MONO : CODEC_PCM16_STEREO;
     wsPcmCarryLen = 0;
+    adpcmBlockFill = 0;
     ttsReadyToPlay = false;
     ttsHoldSinceMs = millis();
     ttsHolding = true;
     return;
   }
   if (strcmp(action, "tts_end") == 0) {
-    ttsMonoMode = false;
+    cloudStreamCodec = CODEC_PCM16_STEREO;
     wsPcmCarryLen = 0;
+    adpcmBlockFill = 0;
     ttsHolding = false;
     ttsReadyToPlay = true;
     return;
@@ -1309,6 +1439,7 @@ void pollCloudWebSocket() {
     hello["volume"] = (int)volumePercent;
     hello["c6_online"] = c6Online;
     hello["tts_mono"] = true;
+    hello["adpcm"] = true;
     if (!cfg.claimCode.isEmpty()) hello["claim_code"] = cfg.claimCode;
     char out[320];
     serializeJson(hello, out, sizeof(out));
@@ -1321,12 +1452,22 @@ void pollCloudWebSocket() {
     wsSendFrame(0x09, nullptr, 0);
   }
 
+  // Telemetrie ușoară nivel buffer PSRAM la fiecare 500 ms în timpul redării -> flow control în buclă închisă pe server
+  static uint32_t lastBufReportMs = 0;
+  if ((isPlayingUdp || ringUsedBytes() > 0) && (millis() - lastBufReportMs >= 500)) {
+    lastBufReportMs = millis();
+    uint32_t bufMs = (uint32_t)(((uint64_t)ringUsedBytes() * 1000ULL) / (SAMPLE_RATE * 4ULL));
+    char bufMsg[48];
+    snprintf(bufMsg, sizeof(bufMsg), "{\"type\":\"buf\",\"ms\":%lu}", (unsigned long)bufMs);
+    wsSendText(bufMsg);
+  }
+
   static uint8_t wsBuf[8192];
   static uint8_t wsFragOpcode = 0x02;
   int framesHandled = 0;
   while (wsClient->available() >= 2 && framesHandled < 16) {
-    // Aplică backpressure TCP curat dacă buffer-ul PSRAM de 512 KB e >95% plin (nu aruncăm audio!)
-    if (ringFreeBytes() < 16384) break;
+    // Păstrează 64 KB liber în PSRAM (un cadru ADPCM de 4 KB se expandează în ~16 KB PCM)
+    if (ringFreeBytes() < 65536) break;
     framesHandled++;
 
     uint8_t hdr[2];
