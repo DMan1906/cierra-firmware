@@ -4,7 +4,10 @@ providers = ["python"]
 NIXPACKS_PYTHON_VERSION = "3.12"
 
 [phases.setup]
-nixPkgs = ["...", "ffmpeg", "deno", "nodejs"]
+nixPkgs = ["...", "ffmpeg", "curl", "unzip"]
+
+[phases.build]
+cmds = ["curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh -s -- -y"]
 
 [start]
 cmd = "uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}"

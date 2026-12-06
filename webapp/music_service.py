@@ -52,13 +52,34 @@ def _resolve_cookiefile() -> str | None:
 
 def _detect_js_runtimes() -> dict[str, dict[str, str]]:
     runtimes: dict[str, dict[str, str]] = {}
-    deno_path = shutil.which("deno")
+    deno_path = "/usr/local/bin/deno" if Path("/usr/local/bin/deno").is_file() else shutil.which("deno")
     if deno_path:
         runtimes["deno"] = {"path": deno_path}
     node_path = shutil.which("node")
     if node_path:
         runtimes["node"] = {"path": node_path}
     return runtimes
+
+
+def _js_runtime_diag(js_runtimes: dict[str, dict[str, str]]) -> str:
+    import subprocess
+
+    parts: list[str] = []
+    for name, cfg in js_runtimes.items():
+        exe = cfg.get("path", name)
+        ver = "?"
+        try:
+            out = subprocess.check_output([exe, "--version"], stderr=subprocess.STDOUT, timeout=3).decode("utf-8", errors="ignore").strip()
+            ver = out.splitlines()[0] if out else "?"
+        except Exception:
+            pass
+        parts.append(f"{name}={ver}")
+    try:
+        import yt_dlp_ejs  # type: ignore
+        parts.append(f"ejs={getattr(yt_dlp_ejs, '__version__', 'ok')}")
+    except Exception:
+        parts.append("ejs=missing")
+    return ", ".join(parts) or "none"
 
 
 def _pick_stream_and_headers(info: dict[str, Any]) -> tuple[str, dict[str, str]]:
@@ -175,7 +196,7 @@ def resolve_audio_stream_url(video_id: str) -> dict[str, Any]:
 
     print(
         f"[MUSIC] Resolving {video_id} | yt-dlp={yt_dlp.version.__version__} "
-        f"| js={list(js_runtimes.keys())} | cookies={bool(cookiefile)}",
+        f"| {_js_runtime_diag(js_runtimes)} | cookies={bool(cookiefile)}",
         flush=True,
     )
 
