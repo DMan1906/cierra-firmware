@@ -1,4 +1,8 @@
-"""SQLite persistence layer for Cierra Smart Speaker mobile WebApp."""
+"""Persistence layer for Cierra Smart Speaker mobile WebApp.
+
+Automatically uses Appwrite Databases when APPWRITE_PROJECT_ID and APPWRITE_API_KEY are set
+(zero data loss across Dokploy redeploys!), and falls back cleanly to local SQLite otherwise.
+"""
 
 from __future__ import annotations
 
@@ -14,7 +18,34 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+import appwrite_store
+
 DB_PATH = Path(os.environ.get("CIERRA_DB_PATH", str(Path(__file__).parent / "cierra.db")))
+
+
+def _use_appwrite() -> bool:
+    return appwrite_store.store.is_configured()
+
+
+def _to_sqlite_int(val: Any) -> int | None:
+    if val is None:
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def get_storage_info() -> dict[str, Any]:
+    if _use_appwrite():
+        return appwrite_store.store.get_storage_info()
+    return {
+        "backend": "sqlite",
+        "ready": True,
+        "database_id": DB_PATH.name,
+        "endpoint": "",
+        "error": "",
+    }
 
 
 def _connect() -> sqlite3.Connection:
@@ -36,6 +67,14 @@ def get_db():
 
 
 def init_db() -> None:
+    if _use_appwrite():
+        try:
+            appwrite_store.store.init_db()
+        except Exception as exc:
+            # Don't crash Uvicorn startup on transient network race; will retry on first request
+            print(f"[DB] Appwrite init deferred: {exc}")
+        return
+
     with get_db() as conn:
         conn.executescript(
             """
@@ -131,6 +170,9 @@ def _hash_password(password: str, salt: str) -> str:
 
 # --- AUTH ---
 def create_user(username: str, password: str) -> dict[str, Any]:
+    if _use_appwrite():
+        return appwrite_store.store.create_user(username, password)
+
     uname = username.strip().lower()
     if len(uname) < 3:
         raise ValueError("Numele de utilizator trebuie să aibă cel puțin 3 caractere.")
@@ -159,6 +201,9 @@ def create_user(username: str, password: str) -> dict[str, Any]:
 
 
 def authenticate_user(username: str, password: str) -> dict[str, Any] | None:
+    if _use_appwrite():
+        return appwrite_store.store.authenticate_user(username, password)
+
     uname = username.strip().lower()
     with get_db() as conn:
         row = conn.execute("SELECT * FROM users WHERE username = ?", (uname,)).fetchone()
@@ -175,6 +220,9 @@ def authenticate_user(username: str, password: str) -> dict[str, Any] | None:
 
 
 def get_user_by_token(token: str) -> dict[str, Any] | None:
+    if _use_appwrite():
+        return appwrite_store.store.get_user_by_token(token)
+
     if not token:
         return None
     with get_db() as conn:
@@ -191,52 +239,78 @@ def get_user_by_token(token: str) -> dict[str, Any] | None:
 
 
 def delete_session(token: str) -> None:
+    if _use_appwrite():
+        appwrite_store.store.delete_session(token)
+        return
+
     with get_db() as conn:
         conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
 
 
 # --- SPEAKERS (UUID PAIRING) ---
-def list_speakers(user_id: int) -> list[dict[str, Any]]:
+def list_speakers(user_id: int | str) -> list[dict[str, Any]]:
+    if _use_appwrite():
+        return appwrite_store.store.list_speakers(user_id)
+
+    uid = _to_sqlite_int(user_id)
+    if uid is None:
+        return []
     with get_db() as conn:
         rows = conn.execute(
             "SELECT * FROM speakers WHERE user_id = ? ORDER BY created_at ASC",
-            (user_id,),
+            (uid,),
         ).fetchall()
         return [dict(r) for r in rows]
 
 
-def get_primary_speaker(user_id: int) -> dict[str, Any] | None:
+def get_primary_speaker(user_id: int | str) -> dict[str, Any] | None:
+    if _use_appwrite():
+        return appwrite_store.store.get_primary_speaker(user_id)
+
     speakers = list_speakers(user_id)
     return speakers[0] if speakers else None
 
 
-def get_speaker(user_id: int, speaker_id: int) -> dict[str, Any] | None:
+def get_speaker(user_id: int | str, speaker_id: int | str) -> dict[str, Any] | None:
+    if _use_appwrite():
+        return appwrite_store.store.get_speaker(user_id, speaker_id)
+
+    uid = _to_sqlite_int(user_id)
+    sid = _to_sqlite_int(speaker_id)
+    if uid is None or sid is None:
+        return None
     with get_db() as conn:
         row = conn.execute(
             "SELECT * FROM speakers WHERE id = ? AND user_id = ?",
-            (speaker_id, user_id),
+            (sid, uid),
         ).fetchone()
         return dict(row) if row else None
 
 
 def link_speaker(
-    user_id: int,
+    user_id: int | str,
     uuid_str: str,
     name: str = "Boxa Cierra",
     ip: str = "",
     audio_port: int = 4444,
     cmd_port: int = 4445,
 ) -> dict[str, Any]:
+    if _use_appwrite():
+        return appwrite_store.store.link_speaker(
+            user_id, uuid_str, name=name, ip=ip, audio_port=audio_port, cmd_port=cmd_port
+        )
+
     clean_uuid = uuid_str.strip().lower()
     if len(clean_uuid) < 8:
         raise ValueError("UUID-ul dispozitivului este invalid.")
     clean_name = name.strip() or "Boxa Cierra"
+    uid = _to_sqlite_int(user_id)
     now = time.time()
 
     with get_db() as conn:
         existing = conn.execute("SELECT * FROM speakers WHERE uuid = ?", (clean_uuid,)).fetchone()
         if existing:
-            if existing["user_id"] != user_id:
+            if existing["user_id"] != uid:
                 raise ValueError("Această boxă (UUID) este deja conectată la alt cont.")
             conn.execute(
                 """
@@ -255,21 +329,27 @@ def link_speaker(
             INSERT INTO speakers (user_id, uuid, name, ip, audio_port, cmd_port, volume, last_seen, created_at)
             VALUES (?, ?, ?, ?, ?, ?, 100, ?, ?)
             """,
-            (user_id, clean_uuid, clean_name, ip.strip(), audio_port, cmd_port, now if ip else 0, now),
+            (uid, clean_uuid, clean_name, ip.strip(), audio_port, cmd_port, now if ip else 0, now),
         )
         row = conn.execute("SELECT * FROM speakers WHERE id = ?", (cur.lastrowid,)).fetchone()
         return dict(row)
 
 
 def update_speaker_runtime(
-    speaker_id: int,
+    speaker_id: int | str,
     *,
     ip: str | None = None,
     volume: int | None = None,
     last_seen: float | None = None,
 ) -> dict[str, Any] | None:
+    if _use_appwrite():
+        return appwrite_store.store.update_speaker_runtime(speaker_id, ip=ip, volume=volume, last_seen=last_seen)
+
+    sid = _to_sqlite_int(speaker_id)
+    if sid is None:
+        return None
     with get_db() as conn:
-        row = conn.execute("SELECT * FROM speakers WHERE id = ?", (speaker_id,)).fetchone()
+        row = conn.execute("SELECT * FROM speakers WHERE id = ?", (sid,)).fetchone()
         if not row:
             return None
         new_ip = ip if ip is not None else row["ip"]
@@ -277,19 +357,29 @@ def update_speaker_runtime(
         new_seen = last_seen if last_seen is not None else row["last_seen"]
         conn.execute(
             "UPDATE speakers SET ip = ?, volume = ?, last_seen = ? WHERE id = ?",
-            (new_ip, new_vol, new_seen, speaker_id),
+            (new_ip, new_vol, new_seen, sid),
         )
-        updated = conn.execute("SELECT * FROM speakers WHERE id = ?", (speaker_id,)).fetchone()
+        updated = conn.execute("SELECT * FROM speakers WHERE id = ?", (sid,)).fetchone()
         return dict(updated)
 
 
-def delete_speaker(user_id: int, speaker_id: int) -> bool:
+def delete_speaker(user_id: int | str, speaker_id: int | str) -> bool:
+    if _use_appwrite():
+        return appwrite_store.store.delete_speaker(user_id, speaker_id)
+
+    uid = _to_sqlite_int(user_id)
+    sid = _to_sqlite_int(speaker_id)
+    if uid is None or sid is None:
+        return False
     with get_db() as conn:
-        cur = conn.execute("DELETE FROM speakers WHERE id = ? AND user_id = ?", (speaker_id, user_id))
+        cur = conn.execute("DELETE FROM speakers WHERE id = ? AND user_id = ?", (sid, uid))
         return cur.rowcount > 0
 
 
 def find_speaker_by_uuid(uuid_str: str) -> dict[str, Any] | None:
+    if _use_appwrite():
+        return appwrite_store.store.find_speaker_by_uuid(uuid_str)
+
     clean = uuid_str.strip().lower()
     with get_db() as conn:
         row = conn.execute("SELECT * FROM speakers WHERE uuid = ?", (clean,)).fetchone()
@@ -297,6 +387,9 @@ def find_speaker_by_uuid(uuid_str: str) -> dict[str, Any] | None:
 
 
 def update_device_state_by_speaker_uuid(uuid_str: str, slug: str, state: int) -> bool:
+    if _use_appwrite():
+        return appwrite_store.store.update_device_state_by_speaker_uuid(uuid_str, slug, state)
+
     sp = find_speaker_by_uuid(uuid_str)
     if not sp:
         return False
@@ -310,7 +403,11 @@ def update_device_state_by_speaker_uuid(uuid_str: str, slug: str, state: int) ->
 
 
 # --- ZERO-UUID SETUP CLAIM CODES (BLE / SOFTAP AUTO-PAIRING) ---
-def create_claim_code(user_id: int, speaker_name: str = "Boxa Cierra", ttl_sec: int = 600) -> dict[str, Any]:
+def create_claim_code(user_id: int | str, speaker_name: str = "Boxa Cierra", ttl_sec: int = 600) -> dict[str, Any]:
+    if _use_appwrite():
+        return appwrite_store.store.create_claim_code(user_id, speaker_name=speaker_name, ttl_sec=ttl_sec)
+
+    uid = _to_sqlite_int(user_id)
     now = time.time()
     clean_name = speaker_name.strip() or "Boxa Cierra"
     with get_db() as conn:
@@ -326,7 +423,7 @@ def create_claim_code(user_id: int, speaker_name: str = "Boxa Cierra", ttl_sec: 
         expires_at = now + ttl_sec
         conn.execute(
             "INSERT INTO claim_codes (code, user_id, speaker_name, expires_at, claimed_uuid) VALUES (?, ?, ?, ?, '')",
-            (code, user_id, clean_name, expires_at),
+            (code, uid, clean_name, expires_at),
         )
     return {"code": code, "speaker_name": clean_name, "expires_at": expires_at}
 
@@ -338,6 +435,9 @@ def consume_claim_code(
     ip: str = "",
     volume: int | None = None,
 ) -> dict[str, Any] | None:
+    if _use_appwrite():
+        return appwrite_store.store.consume_claim_code(code, uuid_str, ip=ip, volume=volume)
+
     clean_code = code.strip()
     clean_uuid = uuid_str.strip().lower()
     if not clean_code or len(clean_uuid) < 8:
@@ -350,7 +450,6 @@ def consume_claim_code(
         user_id = row["user_id"]
         sp_name = row["speaker_name"] or "Boxa Cierra"
 
-        # Physical setup mode allows reclaiming / transferring speaker UUID to this account
         existing = conn.execute("SELECT * FROM speakers WHERE uuid = ?", (clean_uuid,)).fetchone()
         if existing:
             conn.execute(
@@ -377,13 +476,17 @@ def consume_claim_code(
         return {"user_id": user_id, "speaker": dict(sp_row)}
 
 
-def get_claim_status(user_id: int, code: str) -> dict[str, Any]:
+def get_claim_status(user_id: int | str, code: str) -> dict[str, Any]:
+    if _use_appwrite():
+        return appwrite_store.store.get_claim_status(user_id, code)
+
+    uid = _to_sqlite_int(user_id)
     clean_code = code.strip()
     now = time.time()
     with get_db() as conn:
         row = conn.execute(
             "SELECT * FROM claim_codes WHERE code = ? AND user_id = ?",
-            (clean_code, user_id),
+            (clean_code, uid),
         ).fetchone()
         if not row:
             return {"claimed": False, "expired": True, "speaker": None}
@@ -391,32 +494,48 @@ def get_claim_status(user_id: int, code: str) -> dict[str, Any]:
         if claimed_uuid:
             sp = conn.execute(
                 "SELECT * FROM speakers WHERE uuid = ? AND user_id = ?",
-                (claimed_uuid, user_id),
+                (claimed_uuid, uid),
             ).fetchone()
             return {"claimed": True, "expired": False, "speaker": dict(sp) if sp else None}
         return {"claimed": False, "expired": row["expires_at"] < now, "speaker": None}
 
 
 # --- ACCESSORY DEVICES (ESP-NOW C6 NODES) ---
-def list_devices(user_id: int) -> list[dict[str, Any]]:
+def list_devices(user_id: int | str) -> list[dict[str, Any]]:
+    if _use_appwrite():
+        return appwrite_store.store.list_devices(user_id)
+
+    uid = _to_sqlite_int(user_id)
+    if uid is None:
+        return []
     with get_db() as conn:
         rows = conn.execute(
             "SELECT * FROM devices WHERE user_id = ? ORDER BY created_at ASC",
-            (user_id,),
+            (uid,),
         ).fetchall()
         return [dict(r) for r in rows]
 
 
-def get_device(user_id: int, device_id: int) -> dict[str, Any] | None:
+def get_device(user_id: int | str, device_id: int | str) -> dict[str, Any] | None:
+    if _use_appwrite():
+        return appwrite_store.store.get_device(user_id, device_id)
+
+    uid = _to_sqlite_int(user_id)
+    did = _to_sqlite_int(device_id)
+    if uid is None or did is None:
+        return None
     with get_db() as conn:
         row = conn.execute(
             "SELECT * FROM devices WHERE id = ? AND user_id = ?",
-            (device_id, user_id),
+            (did, uid),
         ).fetchone()
         return dict(row) if row else None
 
 
-def find_device_by_slug_or_name(user_id: int, query: str) -> dict[str, Any] | None:
+def find_device_by_slug_or_name(user_id: int | str, query: str) -> dict[str, Any] | None:
+    if _use_appwrite():
+        return appwrite_store.store.find_device_by_slug_or_name(user_id, query)
+
     q = query.strip().lower()
     q_slug = slugify_espnow(query)
     devices = list_devices(user_id)
@@ -430,32 +549,43 @@ def find_device_by_slug_or_name(user_id: int, query: str) -> dict[str, Any] | No
 
 
 def create_device(
-    user_id: int,
+    user_id: int | str,
     name: str,
     device_type: str = "lamp",
     slug: str | None = None,
     mac_address: str = "",
-    speaker_id: int | None = None,
+    speaker_id: int | str | None = None,
 ) -> dict[str, Any]:
+    if _use_appwrite():
+        return appwrite_store.store.create_device(
+            user_id,
+            name=name,
+            device_type=device_type,
+            slug=slug,
+            mac_address=mac_address,
+            speaker_id=speaker_id,
+        )
+
     clean_name = name.strip()
     if not clean_name:
         raise ValueError("Numele dispozitivului nu poate fi gol.")
     clean_slug = slugify_espnow(slug if slug and slug.strip() else clean_name)
+    uid = _to_sqlite_int(user_id)
+    sid = _to_sqlite_int(speaker_id)
 
     with get_db() as conn:
-        if speaker_id is None:
+        if sid is None:
             sp = conn.execute(
                 "SELECT id FROM speakers WHERE user_id = ? ORDER BY created_at ASC LIMIT 1",
-                (user_id,),
+                (uid,),
             ).fetchone()
-            speaker_id = sp["id"] if sp else None
+            sid = sp["id"] if sp else None
 
-        # Ensure unique slug for this user
         base = clean_slug
         candidate = base
         idx = 2
         while conn.execute(
-            "SELECT 1 FROM devices WHERE user_id = ? AND slug = ?", (user_id, candidate)
+            "SELECT 1 FROM devices WHERE user_id = ? AND slug = ?", (uid, candidate)
         ).fetchone():
             suffix = f"_{idx}"
             candidate = f"{base[: 15 - len(suffix)]}{suffix}"
@@ -466,23 +596,30 @@ def create_device(
             INSERT INTO devices (user_id, speaker_id, name, slug, device_type, mac_address, state, created_at)
             VALUES (?, ?, ?, ?, ?, ?, 0, ?)
             """,
-            (user_id, speaker_id, clean_name, candidate, device_type.strip() or "lamp", mac_address.strip(), time.time()),
+            (uid, sid, clean_name, candidate, device_type.strip() or "lamp", mac_address.strip(), time.time()),
         )
         row = conn.execute("SELECT * FROM devices WHERE id = ?", (cur.lastrowid,)).fetchone()
         return dict(row)
 
 
 def update_device(
-    user_id: int,
-    device_id: int,
+    user_id: int | str,
+    device_id: int | str,
     *,
     name: str | None = None,
     device_type: str | None = None,
     state: int | None = None,
 ) -> dict[str, Any] | None:
+    if _use_appwrite():
+        return appwrite_store.store.update_device(user_id, device_id, name=name, device_type=device_type, state=state)
+
+    uid = _to_sqlite_int(user_id)
+    did = _to_sqlite_int(device_id)
+    if uid is None or did is None:
+        return None
     with get_db() as conn:
         row = conn.execute(
-            "SELECT * FROM devices WHERE id = ? AND user_id = ?", (device_id, user_id)
+            "SELECT * FROM devices WHERE id = ? AND user_id = ?", (did, uid)
         ).fetchone()
         if not row:
             return None
@@ -491,20 +628,33 @@ def update_device(
         new_state = int(bool(state)) if state is not None else row["state"]
         conn.execute(
             "UPDATE devices SET name = ?, device_type = ?, state = ? WHERE id = ?",
-            (new_name, new_type, new_state, device_id),
+            (new_name, new_type, new_state, did),
         )
-        updated = conn.execute("SELECT * FROM devices WHERE id = ?", (device_id,)).fetchone()
+        updated = conn.execute("SELECT * FROM devices WHERE id = ?", (did,)).fetchone()
         return dict(updated)
 
 
-def delete_device(user_id: int, device_id: int) -> bool:
+def delete_device(user_id: int | str, device_id: int | str) -> bool:
+    if _use_appwrite():
+        return appwrite_store.store.delete_device(user_id, device_id)
+
+    uid = _to_sqlite_int(user_id)
+    did = _to_sqlite_int(device_id)
+    if uid is None or did is None:
+        return False
     with get_db() as conn:
-        cur = conn.execute("DELETE FROM devices WHERE id = ? AND user_id = ?", (device_id, user_id))
+        cur = conn.execute("DELETE FROM devices WHERE id = ? AND user_id = ?", (did, uid))
         return cur.rowcount > 0
 
 
 # --- CHAT HISTORY ---
-def list_chat_messages(user_id: int, limit: int = 50) -> list[dict[str, Any]]:
+def list_chat_messages(user_id: int | str, limit: int = 50) -> list[dict[str, Any]]:
+    if _use_appwrite():
+        return appwrite_store.store.list_chat_messages(user_id, limit=limit)
+
+    uid = _to_sqlite_int(user_id)
+    if uid is None:
+        return []
     with get_db() as conn:
         rows = conn.execute(
             """
@@ -514,7 +664,7 @@ def list_chat_messages(user_id: int, limit: int = 50) -> list[dict[str, Any]]:
             ORDER BY id DESC
             LIMIT ?
             """,
-            (user_id, limit),
+            (uid, limit),
         ).fetchall()
     out = []
     for r in reversed(rows):
@@ -528,12 +678,18 @@ def list_chat_messages(user_id: int, limit: int = 50) -> list[dict[str, Any]]:
 
 
 def add_chat_message(
-    user_id: int,
+    user_id: int | str,
     role: str,
     content: str,
     actions: list[dict[str, Any]] | None = None,
     tts_clip_id: str = "",
 ) -> dict[str, Any]:
+    if _use_appwrite():
+        return appwrite_store.store.add_chat_message(
+            user_id, role, content, actions=actions, tts_clip_id=tts_clip_id
+        )
+
+    uid = _to_sqlite_int(user_id)
     now = time.time()
     actions_list = actions or []
     with get_db() as conn:
@@ -542,7 +698,7 @@ def add_chat_message(
             INSERT INTO chat_messages (user_id, role, content, actions_json, tts_clip_id, created_at)
             VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (user_id, role, content, json.dumps(actions_list, ensure_ascii=False), tts_clip_id, now),
+            (uid, role, content, json.dumps(actions_list, ensure_ascii=False), tts_clip_id, now),
         )
         return {
             "id": cur.lastrowid,
@@ -554,16 +710,27 @@ def add_chat_message(
         }
 
 
-def clear_chat_messages(user_id: int) -> None:
+def clear_chat_messages(user_id: int | str) -> None:
+    if _use_appwrite():
+        appwrite_store.store.clear_chat_messages(user_id)
+        return
+
+    uid = _to_sqlite_int(user_id)
+    if uid is None:
+        return
     with get_db() as conn:
-        conn.execute("DELETE FROM chat_messages WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM chat_messages WHERE user_id = ?", (uid,))
 
 
 # --- USER SETTINGS ---
-def get_user_settings(user_id: int) -> dict[str, Any]:
+def get_user_settings(user_id: int | str) -> dict[str, Any]:
+    if _use_appwrite():
+        return appwrite_store.store.get_user_settings(user_id)
+
+    uid = _to_sqlite_int(user_id)
     with get_db() as conn:
-        conn.execute("INSERT OR IGNORE INTO user_settings (user_id) VALUES (?)", (user_id,))
-        row = conn.execute("SELECT * FROM user_settings WHERE user_id = ?", (user_id,)).fetchone()
+        conn.execute("INSERT OR IGNORE INTO user_settings (user_id) VALUES (?)", (uid,))
+        row = conn.execute("SELECT * FROM user_settings WHERE user_id = ?", (uid,)).fetchone()
         data = dict(row)
     env_key = os.environ.get("GROQ_API_KEY", "").strip()
     env_model = os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b").strip()
@@ -579,16 +746,26 @@ def get_user_settings(user_id: int) -> dict[str, Any]:
 
 
 def update_user_settings(
-    user_id: int,
+    user_id: int | str,
     *,
     groq_api_key: str | None = None,
     groq_model: str | None = None,
     tts_voice: str | None = None,
     tts_enabled: bool | None = None,
 ) -> dict[str, Any]:
+    if _use_appwrite():
+        return appwrite_store.store.update_user_settings(
+            user_id,
+            groq_api_key=groq_api_key,
+            groq_model=groq_model,
+            tts_voice=tts_voice,
+            tts_enabled=tts_enabled,
+        )
+
+    uid = _to_sqlite_int(user_id)
     with get_db() as conn:
-        conn.execute("INSERT OR IGNORE INTO user_settings (user_id) VALUES (?)", (user_id,))
-        row = conn.execute("SELECT * FROM user_settings WHERE user_id = ?", (user_id,)).fetchone()
+        conn.execute("INSERT OR IGNORE INTO user_settings (user_id) VALUES (?)", (uid,))
+        row = conn.execute("SELECT * FROM user_settings WHERE user_id = ?", (uid,)).fetchone()
         new_key = groq_api_key.strip() if groq_api_key is not None else row["groq_api_key"]
         new_model = groq_model.strip() if groq_model is not None and groq_model.strip() else row["groq_model"]
         new_voice = tts_voice.strip() if tts_voice is not None and tts_voice.strip() else row["tts_voice"]
@@ -599,6 +776,6 @@ def update_user_settings(
             SET groq_api_key = ?, groq_model = ?, tts_voice = ?, tts_enabled = ?
             WHERE user_id = ?
             """,
-            (new_key, new_model, new_voice, new_tts, user_id),
+            (new_key, new_model, new_voice, new_tts, uid),
         )
-    return get_user_settings(user_id)
+    return get_user_settings(uid)

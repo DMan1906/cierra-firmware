@@ -317,6 +317,22 @@ async function refreshAll() {
   $("set-tts-voice").value = setRes.tts_voice || "ro-RO-AlinaNeural";
   $("set-tts-enabled").checked = Boolean(setRes.tts_enabled);
 
+  const stEl = $("storage-status");
+  if (stEl && setRes.storage) {
+    stEl.classList.remove("ok", "err");
+    if (setRes.storage.backend === "appwrite") {
+      if (setRes.storage.ready) {
+        stEl.classList.add("ok");
+        stEl.textContent = `✓ Stocare Appwrite (${setRes.storage.database_id}) — date persistente`;
+      } else {
+        stEl.classList.add("err");
+        stEl.textContent = `⚠️ Appwrite: ${setRes.storage.error || "neconectat"}`;
+      }
+    } else {
+      stEl.textContent = "Stocare SQLite locală (setează APPWRITE_* în Dokploy pentru persistență)";
+    }
+  }
+
   renderSpeaker();
   renderDevices();
   renderChat();

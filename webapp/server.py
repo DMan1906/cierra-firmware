@@ -11,8 +11,9 @@ from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -22,6 +23,7 @@ if str(BASE_DIR) not in sys.path:
 
 load_dotenv(BASE_DIR / ".env")
 
+import appwrite_store  # noqa: E402
 import cierra_bridge  # noqa: E402
 import database  # noqa: E402
 import groq_service  # noqa: E402
@@ -37,6 +39,11 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.exception_handler(appwrite_store.AppwriteError)
+async def handle_appwrite_error(_request: Request, exc: appwrite_store.AppwriteError):
+    return JSONResponse(status_code=502, content={"detail": str(exc)})
 
 
 # --- AUTH DEPENDENCY ---
@@ -119,6 +126,7 @@ def api_health():
     return {
         "status": "ok",
         "cloud_speakers_online": len(cierra_bridge.ws_hub.list_connected()),
+        "storage": database.get_storage_info(),
     }
 
 
@@ -311,14 +319,14 @@ async def api_link_speaker(body: LinkSpeakerRequest, user: dict[str, Any] = Depe
 
 
 @app.delete("/api/speakers/{speaker_id}")
-def api_delete_speaker(speaker_id: int, user: dict[str, Any] = Depends(require_user)):
+def api_delete_speaker(speaker_id: str, user: dict[str, Any] = Depends(require_user)):
     if not database.delete_speaker(user["id"], speaker_id):
         raise HTTPException(status_code=404, detail="Boxa nu a fost găsită.")
     return {"ok": True}
 
 
 @app.post("/api/speakers/{speaker_id}/ping")
-async def api_ping_speaker(speaker_id: int, user: dict[str, Any] = Depends(require_user)):
+async def api_ping_speaker(speaker_id: str, user: dict[str, Any] = Depends(require_user)):
     speaker = database.get_speaker(user["id"], speaker_id)
     if not speaker:
         raise HTTPException(status_code=404, detail="Boxa nu a fost găsită.")
@@ -349,7 +357,7 @@ async def api_ping_speaker(speaker_id: int, user: dict[str, Any] = Depends(requi
 
 
 @app.post("/api/speakers/{speaker_id}/volume")
-def api_speaker_volume(speaker_id: int, body: VolumeRequest, user: dict[str, Any] = Depends(require_user)):
+def api_speaker_volume(speaker_id: str, body: VolumeRequest, user: dict[str, Any] = Depends(require_user)):
     speaker = database.get_speaker(user["id"], speaker_id)
     if not speaker:
         raise HTTPException(status_code=404, detail="Boxa nu a fost găsită.")
@@ -360,7 +368,7 @@ def api_speaker_volume(speaker_id: int, body: VolumeRequest, user: dict[str, Any
 
 
 @app.post("/api/speakers/{speaker_id}/tone")
-def api_speaker_tone(speaker_id: int, body: ToneRequest, user: dict[str, Any] = Depends(require_user)):
+def api_speaker_tone(speaker_id: str, body: ToneRequest, user: dict[str, Any] = Depends(require_user)):
     speaker = database.get_speaker(user["id"], speaker_id)
     if not speaker:
         raise HTTPException(status_code=404, detail="Boxa nu a fost găsită.")
@@ -369,7 +377,7 @@ def api_speaker_tone(speaker_id: int, body: ToneRequest, user: dict[str, Any] = 
 
 
 @app.post("/api/speakers/{speaker_id}/setup_mode")
-def api_speaker_setup_mode(speaker_id: int, user: dict[str, Any] = Depends(require_user)):
+def api_speaker_setup_mode(speaker_id: str, user: dict[str, Any] = Depends(require_user)):
     speaker = database.get_speaker(user["id"], speaker_id)
     if not speaker:
         raise HTTPException(status_code=404, detail="Boxa nu a fost găsită.")
@@ -407,7 +415,7 @@ def api_create_device(body: CreateDeviceRequest, user: dict[str, Any] = Depends(
 
 
 @app.patch("/api/devices/{device_id}")
-def api_update_device(device_id: int, body: UpdateDeviceRequest, user: dict[str, Any] = Depends(require_user)):
+def api_update_device(device_id: str, body: UpdateDeviceRequest, user: dict[str, Any] = Depends(require_user)):
     dev = database.update_device(user["id"], device_id, name=body.name, device_type=body.device_type)
     if not dev:
         raise HTTPException(status_code=404, detail="Dispozitivul nu a fost găsit.")
@@ -415,7 +423,7 @@ def api_update_device(device_id: int, body: UpdateDeviceRequest, user: dict[str,
 
 
 @app.post("/api/devices/{device_id}/toggle")
-def api_toggle_device(device_id: int, body: ToggleDeviceRequest, user: dict[str, Any] = Depends(require_user)):
+def api_toggle_device(device_id: str, body: ToggleDeviceRequest, user: dict[str, Any] = Depends(require_user)):
     dev = database.get_device(user["id"], device_id)
     if not dev:
         raise HTTPException(status_code=404, detail="Dispozitivul nu a fost găsit.")
@@ -431,7 +439,7 @@ def api_toggle_device(device_id: int, body: ToggleDeviceRequest, user: dict[str,
 
 
 @app.delete("/api/devices/{device_id}")
-def api_delete_device(device_id: int, user: dict[str, Any] = Depends(require_user)):
+def api_delete_device(device_id: str, user: dict[str, Any] = Depends(require_user)):
     if not database.delete_device(user["id"], device_id):
         raise HTTPException(status_code=404, detail="Dispozitivul nu a fost găsit.")
     return {"ok": True}
@@ -588,6 +596,7 @@ def api_get_settings(user: dict[str, Any] = Depends(require_user)):
         "groq_model": s["groq_model"],
         "tts_voice": s["tts_voice"],
         "tts_enabled": s["tts_enabled"],
+        "storage": database.get_storage_info(),
     }
 
 
