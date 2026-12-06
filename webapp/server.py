@@ -21,7 +21,9 @@ BASE_DIR = Path(__file__).resolve().parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
-load_dotenv(BASE_DIR / ".env")
+# Load .env from project root or webapp/ without overriding Dokploy runtime env vars
+load_dotenv(BASE_DIR.parent / ".env", override=False)
+load_dotenv(BASE_DIR / ".env", override=False)
 
 import appwrite_store  # noqa: E402
 import cierra_bridge  # noqa: E402
@@ -43,7 +45,7 @@ app.add_middleware(
 
 @app.exception_handler(appwrite_store.AppwriteError)
 async def handle_appwrite_error(_request: Request, exc: appwrite_store.AppwriteError):
-    return JSONResponse(status_code=502, content={"detail": str(exc)})
+    return JSONResponse(status_code=502, content={"detail": str(exc), "storage": database.get_storage_info()})
 
 
 # --- AUTH DEPENDENCY ---

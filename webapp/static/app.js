@@ -76,6 +76,8 @@ $("auth-tab-register").addEventListener("click", () => setAuthMode("register"));
 
 $("auth-form").addEventListener("submit", async (e) => {
   e.preventDefault();
+  const errBox = $("auth-error");
+  if (errBox) { errBox.textContent = ""; errBox.classList.add("hidden"); }
   const username = $("auth-username").value.trim();
   const password = $("auth-password").value;
   const endpoint = state.authMode === "login" ? "/api/auth/login" : "/api/auth/register";
@@ -86,9 +88,36 @@ $("auth-form").addEventListener("submit", async (e) => {
     localStorage.setItem("cierra_token", state.token);
     await enterApp();
   } catch (err) {
+    if (errBox) {
+      errBox.textContent = `⚠️ ${err.message}`;
+      errBox.classList.remove("hidden");
+    }
     showToast(err.message, true);
+    checkAuthStorageHealth();
   }
 });
+
+async function checkAuthStorageHealth() {
+  const el = $("auth-storage-badge");
+  if (!el) return;
+  try {
+    const h = await api("/api/health");
+    const st = h && h.storage;
+    el.classList.remove("ok", "err");
+    if (!st) return;
+    if (st.backend === "appwrite") {
+      if (st.ready) {
+        el.classList.add("ok");
+        el.textContent = `✓ Appwrite conectat (${st.database_id})`;
+      } else {
+        el.classList.add("err");
+        el.textContent = `⚠️ Appwrite neconectat (${st.endpoint}): ${st.error || "verifică variabilele Environment"}`;
+      }
+    } else {
+      el.textContent = "Stocare locală SQLite (variabilele APPWRITE_* nu sunt detectate)";
+    }
+  } catch {}
+}
 
 $("logout-btn").addEventListener("click", async () => {
   try { await api("/api/auth/logout", { method: "POST" }); } catch {}
@@ -953,6 +982,7 @@ async function enterApp() {
 }
 
 (async function init() {
+  checkAuthStorageHealth();
   if (!state.token) return;
   try {
     state.user = await api("/api/auth/me");

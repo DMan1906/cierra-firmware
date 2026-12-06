@@ -121,10 +121,29 @@ _SCHEMA: list[tuple[str, str, list[tuple[str, str, bool, dict[str, Any]]], bool]
 ]
 
 
+def _clean_env(*names: str, default: str = "", remove_inner_ws: bool = False) -> str:
+    """Read the first non-empty env var from aliases, stripping quotes, angle brackets, and whitespace."""
+    for name in names:
+        raw = os.environ.get(name)
+        if raw is not None and raw.strip():
+            val = raw.strip().strip('"').strip("'").strip()
+            if val.startswith("<") and val.endswith(">") and len(val) > 2:
+                val = val[1:-1].strip()
+            if remove_inner_ws:
+                val = re.sub(r"\s+", "", val)
+            if val:
+                return val
+    return default
+
+
 def _normalize_endpoint(raw: str) -> str:
-    ep = (raw or "").strip().rstrip("/")
+    ep = (raw or "").strip().strip('"').strip("'").strip().rstrip("/")
+    if ep.startswith("<") and ep.endswith(">") and len(ep) > 2:
+        ep = ep[1:-1].strip().rstrip("/")
     if not ep:
         return "https://cloud.appwrite.io/v1"
+    if not ep.startswith(("http://", "https://")):
+        ep = f"https://{ep}"
     if not ep.endswith("/v1"):
         ep = f"{ep}/v1"
     return ep
@@ -177,16 +196,29 @@ class AppwriteStore:
 
     @staticmethod
     def is_configured() -> bool:
-        proj = os.environ.get("APPWRITE_PROJECT_ID", "").strip()
-        key = os.environ.get("APPWRITE_API_KEY", "").strip()
+        proj = _clean_env("APPWRITE_PROJECT_ID", "NEXT_PUBLIC_APPWRITE_PROJECT_ID", "APPWRITE_PROJECT", remove_inner_ws=True)
+        key = _clean_env("APPWRITE_API_KEY", "APPWRITE_KEY", "APPWRITE_SECRET_KEY", remove_inner_ws=True)
         return bool(proj and key)
 
     def _config(self) -> tuple[str, str, str, str, bool]:
-        endpoint = _normalize_endpoint(os.environ.get("APPWRITE_ENDPOINT", "https://cloud.appwrite.io/v1"))
-        project_id = os.environ.get("APPWRITE_PROJECT_ID", "").strip()
-        api_key = os.environ.get("APPWRITE_API_KEY", "").strip()
-        db_id = os.environ.get("APPWRITE_DATABASE_ID", "").strip() or "cierra"
-        verify_ssl = os.environ.get("APPWRITE_VERIFY_SSL", "true").strip().lower() not in ("0", "false", "no")
+        raw_ep = _clean_env(
+            "APPWRITE_ENDPOINT",
+            "NEXT_PUBLIC_APPWRITE_ENDPOINT",
+            "APPWRITE_URL",
+            "APPWRITE_API_ENDPOINT",
+            default="https://cloud.appwrite.io/v1",
+            remove_inner_ws=True,
+        )
+        endpoint = _normalize_endpoint(raw_ep)
+        project_id = _clean_env(
+            "APPWRITE_PROJECT_ID",
+            "NEXT_PUBLIC_APPWRITE_PROJECT_ID",
+            "APPWRITE_PROJECT",
+            remove_inner_ws=True,
+        )
+        api_key = _clean_env("APPWRITE_API_KEY", "APPWRITE_KEY", "APPWRITE_SECRET_KEY", remove_inner_ws=True)
+        db_id = _clean_env("APPWRITE_DATABASE_ID", "APPWRITE_DB_ID", default="cierra", remove_inner_ws=True)
+        verify_ssl = _clean_env("APPWRITE_VERIFY_SSL", default="true").lower() not in ("0", "false", "no")
         return endpoint, project_id, api_key, db_id, verify_ssl
 
     def _get_client(self) -> tuple[httpx.Client, str]:
@@ -222,8 +254,13 @@ class AppwriteStore:
         params: list[tuple[str, str]] | None = None,
         allow_status: tuple[int, ...] = (),
     ) -> tuple[int, dict[str, Any]]:
-        client, _ = self._get_client()
-        resp = client.request(method, path, json=json_body, params=params)
+        client, endpoint = self._get_client()
+        try:
+            resp = client.request(method, path, json=json_body, params=params)
+        except httpx.RequestError as exc:
+            msg = f"Nu pot contacta serverul Appwrite ({endpoint}): {exc}"
+            self._last_error = msg
+            raise AppwriteError(502, msg, err_type="connection_error") from exc
         data: dict[str, Any] = {}
         if resp.content:
             try:
@@ -238,16 +275,27 @@ class AppwriteStore:
 
         msg = str(data.get("message") or resp.text[:300] or f"HTTP {resp.status_code}")
         err_type = str(data.get("type") or "")
-        raise AppwriteError(resp.status_code, f"Appwrite ({resp.status_code}): {msg}", err_type=err_type)
+        full_msg = f"Appwrite ({resp.status_code} @ {endpoint}): {msg}"
+        self._last_error = full_msg
+        raise AppwriteError(resp.status_code, full_msg, err_type=err_type)
 
     def get_storage_info(self) -> dict[str, Any]:
-        endpoint, project_id, _key, db_id, _verify = self._config()
+        endpoint, project_id, api_key, db_id, _verify = self._config()
+        has_explicit_ep = bool(
+            _clean_env("APPWRITE_ENDPOINT", "NEXT_PUBLIC_APPWRITE_ENDPOINT", "APPWRITE_URL", "APPWRITE_API_ENDPOINT")
+        )
         return {
             "backend": "appwrite",
             "ready": self._ready,
             "endpoint": endpoint,
             "project_id": project_id,
             "database_id": self._database_id or db_id,
+            "env_seen": {
+                "endpoint": has_explicit_ep,
+                "project_id": bool(project_id),
+                "api_key": bool(api_key),
+                "database_id": bool(_clean_env("APPWRITE_DATABASE_ID", "APPWRITE_DB_ID")),
+            },
             "error": self._last_error,
         }
 
