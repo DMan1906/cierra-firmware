@@ -491,7 +491,7 @@ class AudioStreamManager:
 
                     if preroll_left > 0:
                         preroll_left -= usable
-                        time.sleep(0.002)
+                        time.sleep(0.008)
                         next_tick = time.perf_counter()
                     else:
                         next_tick += (usable // 4) / float(AUDIO_SAMPLE_RATE)
@@ -549,8 +549,8 @@ class AudioStreamManager:
                                 break
                             sent_bytes += len(pkt)
                             if sent_bytes <= preroll_budget:
-                                # Umple rapid buffer-ul PSRAM de pe ESP32-S3 (fără întreruperi de rețea)
-                                time.sleep(0.003)
+                                # Umple rapid (~5x viteza de redare) buffer-ul PSRAM fără a sufoca TLS-ul ESP32
+                                time.sleep(0.008)
                                 next_tick = time.perf_counter()
                             else:
                                 next_tick += (len(pkt) // 4) / float(AUDIO_SAMPLE_RATE)

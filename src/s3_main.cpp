@@ -268,14 +268,44 @@ static inline uint32_t ringFreeBytes() {
   return (ringSize > 0) ? (ringSize - (writePos - readPos)) : 0;
 }
 
+// Buffer rezidual 0..3 bytes pentru a păstra alinierea stereo 16-bit (4 B/frame) la fragmente WebSocket
+static uint8_t wsPcmCarry[4] = {0, 0, 0, 0};
+static size_t  wsPcmCarryLen = 0;
+
 // --- RING BUFFER & WEBSOCKET HELPERS ---
 void enqueueAudioPcm(const uint8_t* data, size_t len, bool fromCloud) {
-  if (!ringBuf || ringSize == 0) return;
-  len &= ~3U;
-  if (len == 0) return;
+  if (!ringBuf || ringSize == 0 || !data || len == 0) return;
 
   lastAudioRxMs = millis();
   lastAudioFromCloud = fromCloud;
+
+  if (fromCloud) {
+    // Reasamblează orice rest 1..3 bytes din frame-ul WebSocket anterior
+    if (wsPcmCarryLen > 0) {
+      size_t need = 4 - wsPcmCarryLen;
+      if (len < need) {
+        memcpy(wsPcmCarry + wsPcmCarryLen, data, len);
+        wsPcmCarryLen += len;
+        return;
+      }
+      memcpy(wsPcmCarry + wsPcmCarryLen, data, need);
+      wsPcmCarryLen = 0;
+      enqueueAudioPcm(wsPcmCarry, 4, false);
+      lastAudioFromCloud = true;
+      data += need;
+      len -= need;
+    }
+    size_t rem = len & 3U;
+    if (rem > 0) {
+      memcpy(wsPcmCarry, data + (len - rem), rem);
+      wsPcmCarryLen = rem;
+      len -= rem;
+    }
+    if (len == 0) return;
+  } else {
+    len &= ~3U;
+    if (len == 0) return;
+  }
 
   uint32_t used = writePos - readPos;
   if ((ringSize - used) >= (uint32_t)len) {
@@ -329,7 +359,7 @@ bool wsSendText(const char* text) {
   return wsSendFrame(0x01, (const uint8_t*)text, strlen(text));
 }
 
-bool wsReadExact(uint8_t* dst, size_t len, uint32_t timeoutMs = 250) {
+bool wsReadExact(uint8_t* dst, size_t len, uint32_t timeoutMs = 4000) {
   size_t got = 0;
   uint32_t t0 = millis();
   while (got < len) {
@@ -337,7 +367,10 @@ bool wsReadExact(uint8_t* dst, size_t len, uint32_t timeoutMs = 250) {
     int avail = wsClient->available();
     if (avail > 0) {
       int n = wsClient->read(dst + got, len - got);
-      if (n > 0) got += (size_t)n;
+      if (n > 0) {
+        got += (size_t)n;
+        t0 = millis(); // Resetează timeout-ul cât timp curg date
+      }
     } else {
       if (millis() - t0 > timeoutMs) return false;
       vTaskDelay(pdMS_TO_TICKS(1));
@@ -346,9 +379,13 @@ bool wsReadExact(uint8_t* dst, size_t len, uint32_t timeoutMs = 250) {
   return true;
 }
 
-void wsDisconnect() {
+void wsDisconnect(const char* reason = nullptr) {
+  if (reason && cloudWsConnected) {
+    Serial.printf("[CLOUD] WebSocket închis (%s)\n", reason);
+  }
   if (wsClient) wsClient->stop();
   cloudWsConnected = false;
+  wsPcmCarryLen = 0;
 }
 
 // --- TRIMITERE COMANDĂ JSON CĂTRE XIAO C6 PRIN UART ---
@@ -1021,7 +1058,7 @@ void ensureMqttConnection() {
   if (now - lastAttempt < 30000) return;
   lastAttempt = now;
 
-  wifiClient.setTimeout(1);
+  wifiClient.setTimeout(2000);
   String clientId = String("cierra-s3-") + deviceShortId;
   if (mqtt.connect(clientId.c_str())) {
     Serial.println("[MQTT] Conectat!");
@@ -1125,19 +1162,19 @@ void pollCloudWebSocket() {
 
   if (!cloudWsConnected || !wsClient || !wsClient->connected()) {
     if (cloudWsConnected) {
-      Serial.println("[CLOUD] WebSocket deconectat.");
-      wsDisconnect();
+      wsDisconnect("conexiune pierdută");
     }
-    if (millis() - lastReconnectMs < 5000) return;
+    if (millis() - lastReconnectMs < 2000) return;
     lastReconnectMs = millis();
 
+    // IMPORTANT în Arduino Core 3.x/4.0: setTimeout() primește MILISECUNDE (nu secunde)!
     if (cfg.cloudTls) {
       wsTlsClient.setInsecure();
-      wsTlsClient.setTimeout(3);
+      wsTlsClient.setTimeout(10000);
       wsTlsClient.setNoDelay(true);
       wsClient = &wsTlsClient;
     } else {
-      wsPlainClient.setTimeout(3);
+      wsPlainClient.setTimeout(10000);
       wsPlainClient.setNoDelay(true);
       wsClient = &wsPlainClient;
     }
@@ -1205,49 +1242,55 @@ void pollCloudWebSocket() {
   }
 
   static uint8_t wsBuf[8192];
+  static uint8_t wsFragOpcode = 0x02;
   int framesHandled = 0;
-  while (wsClient->available() >= 2 && framesHandled < 12) {
+  while (wsClient->available() >= 2 && framesHandled < 16) {
     // Aplică backpressure TCP curat dacă buffer-ul PSRAM de 512 KB e >95% plin (nu aruncăm audio!)
     if (ringFreeBytes() < 16384) break;
     framesHandled++;
 
     uint8_t hdr[2];
-    if (!wsReadExact(hdr, 2, 100)) { wsDisconnect(); return; }
+    if (!wsReadExact(hdr, 2, 4000)) { wsDisconnect("timeout header"); return; }
     uint8_t opcode = hdr[0] & 0x0F;
     bool masked = (hdr[1] & 0x80) != 0;
     size_t payLen = hdr[1] & 0x7F;
 
+    if (opcode == 0x01 || opcode == 0x02) {
+      wsFragOpcode = opcode;
+    }
+    uint8_t effectiveOpcode = (opcode == 0x00) ? wsFragOpcode : opcode;
+
     if (payLen == 126) {
       uint8_t ext[2];
-      if (!wsReadExact(ext, 2, 100)) { wsDisconnect(); return; }
+      if (!wsReadExact(ext, 2, 4000)) { wsDisconnect("timeout len16"); return; }
       payLen = ((size_t)ext[0] << 8) | ext[1];
     } else if (payLen == 127) {
-      wsDisconnect();
+      wsDisconnect("frame 64-bit nesuportat");
       return;
     }
 
     uint8_t maskKey[4] = {0, 0, 0, 0};
-    if (masked && !wsReadExact(maskKey, 4, 100)) { wsDisconnect(); return; }
+    if (masked && !wsReadExact(maskKey, 4, 4000)) { wsDisconnect("timeout mask"); return; }
 
     if (payLen > sizeof(wsBuf) - 1) {
       size_t rem = payLen;
       while (rem > 0) {
         size_t chunk = (rem < sizeof(wsBuf)) ? rem : sizeof(wsBuf);
-        if (!wsReadExact(wsBuf, chunk, 250)) { wsDisconnect(); return; }
-        if (opcode == 0x02 && !masked) enqueueAudioPcm(wsBuf, chunk, true);
+        if (!wsReadExact(wsBuf, chunk, 4000)) { wsDisconnect("timeout payload mare"); return; }
+        if (effectiveOpcode == 0x02 && !masked) enqueueAudioPcm(wsBuf, chunk, true);
         rem -= chunk;
       }
       continue;
     }
 
-    if (payLen > 0 && !wsReadExact(wsBuf, payLen, 250)) { wsDisconnect(); return; }
+    if (payLen > 0 && !wsReadExact(wsBuf, payLen, 4000)) { wsDisconnect("timeout payload"); return; }
     if (masked) {
       for (size_t i = 0; i < payLen; i++) wsBuf[i] ^= maskKey[i & 3U];
     }
 
-    if (opcode == 0x02) {
+    if (effectiveOpcode == 0x02) {
       enqueueAudioPcm(wsBuf, payLen, true);
-    } else if (opcode == 0x01) {
+    } else if (effectiveOpcode == 0x01) {
       wsBuf[payLen] = '\0';
       JsonDocument doc;
       if (!deserializeJson(doc, (const char*)wsBuf)) {
@@ -1262,7 +1305,7 @@ void pollCloudWebSocket() {
     } else if (opcode == 0x09) {
       wsSendFrame(0x0A, wsBuf, payLen);
     } else if (opcode == 0x08) {
-      wsDisconnect();
+      wsDisconnect("close de la server");
       return;
     }
   }
