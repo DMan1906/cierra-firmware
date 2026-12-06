@@ -92,7 +92,7 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS user_settings (
                 user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
                 groq_api_key TEXT NOT NULL DEFAULT '',
-                groq_model TEXT NOT NULL DEFAULT 'llama-3.3-70b-versatile',
+                groq_model TEXT NOT NULL DEFAULT 'qwen/qwen3.8-27b',
                 tts_voice TEXT NOT NULL DEFAULT 'ro-RO-AlinaNeural',
                 tts_enabled INTEGER NOT NULL DEFAULT 1
             );
@@ -106,6 +106,14 @@ def init_db() -> None:
             );
             """
         )
+        # One-time migration: switch legacy default model to qwen/qwen3.8-27b
+        ver = conn.execute("PRAGMA user_version").fetchone()[0]
+        if ver < 1:
+            conn.execute(
+                "UPDATE user_settings SET groq_model = 'qwen/qwen3.8-27b' "
+                "WHERE groq_model = '' OR groq_model = 'llama-3.3-70b-versatile'"
+            )
+            conn.execute("PRAGMA user_version = 1")
 
 
 def slugify_espnow(name: str) -> str:
@@ -558,7 +566,7 @@ def get_user_settings(user_id: int) -> dict[str, Any]:
         row = conn.execute("SELECT * FROM user_settings WHERE user_id = ?", (user_id,)).fetchone()
         data = dict(row)
     env_key = os.environ.get("GROQ_API_KEY", "").strip()
-    env_model = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
+    env_model = os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b").strip()
     env_voice = os.environ.get("TTS_VOICE", "ro-RO-AlinaNeural").strip()
     effective_key = data["groq_api_key"].strip() or env_key
     return {

@@ -39,8 +39,11 @@ _NON_CHAT_TOKENS = (
     "allam",
 )
 
+DEFAULT_GROQ_MODEL = "qwen/qwen3.8-27b"
+
 # Preferred reliable tool-calling models (used to pick best default / failover order)
 _PREFERRED_TOOL_MODELS = (
+    "qwen/qwen3.8-27b",
     "llama-3.3-70b-versatile",
     "openai/gpt-oss-120b",
     "meta-llama/llama-4-scout-17b-16e-instruct",
@@ -51,6 +54,14 @@ _PREFERRED_TOOL_MODELS = (
 )
 
 FALLBACK_MODELS: list[dict[str, Any]] = [
+    {
+        "id": "qwen/qwen3.8-27b",
+        "owned_by": "Alibaba Cloud",
+        "created": 1775000000,
+        "context_window": 131072,
+        "recommended": True,
+        "label": "qwen/qwen3.8-27b • Alibaba Cloud • 128k (Recomandat • Gratuit)",
+    },
     {
         "id": "openai/gpt-oss-120b",
         "owned_by": "OpenAI",
@@ -81,7 +92,7 @@ FALLBACK_MODELS: list[dict[str, Any]] = [
         "created": 1733447754,
         "context_window": 131072,
         "recommended": True,
-        "label": "llama-3.3-70b-versatile • Meta • 128k (Recomandat • Gratuit)",
+        "label": "llama-3.3-70b-versatile • Meta • 128k (Gratuit)",
     },
     {
         "id": "llama-3.1-8b-instant",
@@ -257,7 +268,7 @@ def _format_model_entry(item: dict[str, Any], is_newest: bool = False) -> dict[s
     if ctx_str:
         parts.append(ctx_str)
 
-    tag = "Recomandat • Gratuit" if model_id == "llama-3.3-70b-versatile" else ("Nou • Gratuit" if is_newest else "Gratuit")
+    tag = "Recomandat • Gratuit" if model_id == DEFAULT_GROQ_MODEL else ("Nou • Gratuit" if is_newest else "Gratuit")
     label = f"{' • '.join(parts)} ({tag})"
     return {
         "id": model_id,
@@ -276,7 +287,7 @@ def pick_best_default_model(models: list[dict[str, Any]], current_model: str = "
     for pref in _PREFERRED_TOOL_MODELS:
         if pref in ids:
             return pref
-    return ids[0] if ids else "llama-3.3-70b-versatile"
+    return ids[0] if ids else DEFAULT_GROQ_MODEL
 
 
 def _extract_groq_error(resp: httpx.Response) -> tuple[str, str]:
@@ -528,11 +539,18 @@ async def _post_completion(
         "temperature": 0.3,
         "max_completion_tokens": 1024,
     }
+    # For Qwen3/Qwen3.8 reasoning models, disable slow thinking tokens so smart-speaker voice replies stay instant
+    if "qwen3" in model.lower():
+        payload["reasoning_effort"] = "none"
     if use_tools:
         payload["tools"] = TOOLS
         payload["tool_choice"] = "auto"
 
     resp = await client.post(GROQ_CHAT_URL, headers=headers, json=payload)
+    # Fallback if a specific model rejects reasoning_effort
+    if resp.status_code == 400 and "reasoning_effort" in payload and "reasoning" in (resp.text or "").lower():
+        payload.pop("reasoning_effort", None)
+        resp = await client.post(GROQ_CHAT_URL, headers=headers, json=payload)
     # Fallback for older OpenAI-compatible models that reject max_completion_tokens
     if resp.status_code == 400 and "max_completion_tokens" in (resp.text or "").lower():
         payload.pop("max_completion_tokens", None)
@@ -554,7 +572,7 @@ async def run_groq_chat(
             "Cheia GROQ_API_KEY nu este configurată. Adaug-o în tab-ul Boxă -> Setări AI.",
         )
 
-    active_model = (settings.get("groq_model") or "").strip() or "llama-3.3-70b-versatile"
+    active_model = (settings.get("groq_model") or "").strip() or DEFAULT_GROQ_MODEL
     devices = database.list_devices(user_id)
     history = database.list_chat_messages(user_id, limit=10)
 
@@ -631,7 +649,7 @@ async def run_groq_chat(
                     or "tool" in low_msg
                     or "function" in low_msg
                 ):
-                    if attempt == 0 and active_model != "llama-3.3-70b-versatile":
+                    if attempt == 0 and active_model != DEFAULT_GROQ_MODEL:
                         nxt = await _next_fallback_model()
                         if nxt:
                             active_model = nxt
