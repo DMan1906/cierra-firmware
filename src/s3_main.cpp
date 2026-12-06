@@ -9,6 +9,7 @@
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
 #include <LittleFS.h>
+#include <soc/ledc_struct.h>
 #include <math.h>
 #include <string.h>
 
@@ -19,7 +20,7 @@ const char* DEFAULT_CLOUD_HOST  = ""; // Completat automat din WebApp prin Bluet
 constexpr uint16_t DEFAULT_CLOUD_PORT = 443;
 constexpr bool     DEFAULT_CLOUD_TLS  = true;
 
-const char* MQTT_BROKER = "192.168.1.100"; // IP server Mosquitto (opțional)
+const char* MQTT_BROKER = ""; // Opțional: IP server Mosquitto (lăsat gol ca să nu blocheze rețeaua în căutare)
 constexpr int      MQTT_PORT          = 1883;
 constexpr uint16_t UDP_AUDIO_PORT     = 4444; // Receptor streaming PCM 24 kHz stereo 16-bit + discovery
 constexpr uint16_t UDP_CMD_PORT       = 4445; // Receptor comenzi JSON directe LAN
@@ -47,14 +48,32 @@ constexpr int32_t  PWM_MAX_AMP  = 500;   // Rezoluție completă 10-bit (după a
 constexpr uint32_t SAMPLE_RATE  = 24000; // Streaming UDP/WSS: 24 kHz stereo 16-bit
 constexpr uint32_t TONE_FADE_MS = 5;     // Rampă fade-in/fade-out 5 ms anti-clic
 
-// --- RING BUFFER LOCK-FREE PENTRU STREAMING (32 KB = ~340 ms) ---
-constexpr uint32_t RING_SIZE       = 32768;
-constexpr uint32_t RING_MASK       = RING_SIZE - 1;
-constexpr uint32_t START_THRESHOLD = 8192;
+// --- STAGE 1: RING BUFFER MARE ÎN PSRAM (512 KB = ~5.46 secunde la 24 kHz stereo 16-bit) ---
+constexpr uint32_t RING_SIZE_PSRAM       = 524288; // 512 KB în PSRAM (absoarbe complet jitter-ul Internet/Dokploy)
+constexpr uint32_t RING_SIZE_FALLBACK    = 65536;  // 64 KB fallback în RAM intern
+constexpr uint32_t START_THRESHOLD_CLOUD = 36864;  // ~384 ms pre-buffer pentru Cloud WebSocket (wss://)
+constexpr uint32_t START_THRESHOLD_UDP   = 12288;  // ~128 ms pre-buffer pentru LAN UDP (stream_to_cierra.py)
 
-uint8_t ringBuf[RING_SIZE];
-volatile uint32_t writePos = 0;
-volatile uint32_t readPos  = 0;
+uint8_t*          ringBuf            = nullptr;
+uint32_t          ringSize           = 0;
+uint32_t          ringMask           = 0;
+volatile uint32_t writePos           = 0;
+volatile uint32_t readPos            = 0;
+volatile uint32_t lastAudioRxMs      = 0;
+volatile bool     lastAudioFromCloud = false;
+
+// --- STAGE 2: FIFO MIC ÎN SRAM INTERN + TIMER HARDWARE EXACT 24.000 Hz (ZERO JITTER) ---
+constexpr uint32_t ISR_FIFO_FRAMES = 1024; // 1024 frame-uri stereo (~42.67 ms) exclusiv în DRAM intern
+constexpr uint32_t ISR_FIFO_MASK   = ISR_FIFO_FRAMES - 1;
+
+static int16_t  DRAM_ATTR isrFifoL[ISR_FIFO_FRAMES];
+static int16_t  DRAM_ATTR isrFifoR[ISR_FIFO_FRAMES];
+static volatile uint32_t DRAM_ATTR isrWriteFrame = 0;
+static volatile uint32_t DRAM_ATTR isrReadFrame  = 0;
+static volatile int32_t  DRAM_ATTR isrLastDutyL  = PWM_MID;
+static volatile int32_t  DRAM_ATTR isrLastDutyR  = PWM_MID;
+static volatile int32_t  DRAM_ATTR isrAmpCache   = PWM_MAX_AMP;
+static hw_timer_t* audioTimer = nullptr;
 
 // --- CONFIGURAȚIE PERSISTENTĂ DIN NVS ---
 struct CierraConfig {
@@ -185,15 +204,83 @@ inline int clampPwmDuty(int val) {
   return val;
 }
 
+// --- SCRIERE DIRECTĂ LEDC ÎN IRAM + ISR TIMER HARDWARE 24 kHz ---
+static inline void IRAM_ATTR fastPwmWrite(uint8_t ch, uint32_t duty) {
+  LEDC.channel_group[0].channel[ch].duty.duty = duty << 4;
+  LEDC.channel_group[0].channel[ch].conf1.duty_start = 1;
+  LEDC.channel_group[0].channel[ch].conf0.low_speed_update = 1;
+}
+
+void IRAM_ATTR onAudioTimerIsr() {
+  uint32_t r = isrReadFrame;
+  uint32_t w = isrWriteFrame;
+  int32_t dL, dR;
+
+  if (w != r) {
+    uint32_t idx = r & ISR_FIFO_MASK;
+    int32_t amp = isrAmpCache;
+    dL = PWM_MID + (((int32_t)isrFifoL[idx] * amp) >> 15);
+    dR = PWM_MID + (((int32_t)isrFifoR[idx] * amp) >> 15);
+    isrReadFrame = r + 1;
+    if (dL < 0) dL = 0;
+    else if (dL > 1023) dL = 1023;
+    if (dR < 0) dR = 0;
+    else if (dR > 1023) dR = 1023;
+    isrLastDutyL = dL;
+    isrLastDutyR = dR;
+  } else {
+    // Rampă lină înapoi la 512 (1.65V) fără pocnituri/clicuri pe tăcere sau underrun
+    dL = isrLastDutyL;
+    dR = isrLastDutyR;
+    if (dL > PWM_MID) { dL -= 2; if (dL < PWM_MID) dL = PWM_MID; }
+    else if (dL < PWM_MID) { dL += 2; if (dL > PWM_MID) dL = PWM_MID; }
+    if (dR > PWM_MID) { dR -= 2; if (dR < PWM_MID) dR = PWM_MID; }
+    else if (dR < PWM_MID) { dR += 2; if (dR > PWM_MID) dR = PWM_MID; }
+    isrLastDutyL = dL;
+    isrLastDutyR = dR;
+  }
+
+  fastPwmWrite(0, (uint32_t)dL);
+  fastPwmWrite(1, (uint32_t)dR);
+}
+
+static inline uint32_t isrFreeFrames() {
+  return ISR_FIFO_FRAMES - (isrWriteFrame - isrReadFrame);
+}
+
+static inline void pushIsrFrameBlocking(int16_t sL, int16_t sR) {
+  while (isrFreeFrames() == 0) {
+    vTaskDelay(pdMS_TO_TICKS(1));
+  }
+  uint32_t w = isrWriteFrame;
+  uint32_t idx = w & ISR_FIFO_MASK;
+  isrFifoL[idx] = sL;
+  isrFifoR[idx] = sR;
+  __sync_synchronize();
+  isrWriteFrame = w + 1;
+}
+
+static inline uint32_t ringUsedBytes() {
+  return writePos - readPos;
+}
+
+static inline uint32_t ringFreeBytes() {
+  return (ringSize > 0) ? (ringSize - (writePos - readPos)) : 0;
+}
+
 // --- RING BUFFER & WEBSOCKET HELPERS ---
-void enqueueAudioPcm(const uint8_t* data, size_t len) {
+void enqueueAudioPcm(const uint8_t* data, size_t len, bool fromCloud) {
+  if (!ringBuf || ringSize == 0) return;
   len &= ~3U;
   if (len == 0) return;
 
+  lastAudioRxMs = millis();
+  lastAudioFromCloud = fromCloud;
+
   uint32_t used = writePos - readPos;
-  if ((RING_SIZE - used) >= (uint32_t)len) {
-    uint32_t pos = writePos & RING_MASK;
-    uint32_t tailSpace = RING_SIZE - pos;
+  if ((ringSize - used) >= (uint32_t)len) {
+    uint32_t pos = writePos & ringMask;
+    uint32_t tailSpace = ringSize - pos;
     uint32_t firstPart = ((uint32_t)len < tailSpace) ? (uint32_t)len : tailSpace;
     memcpy(ringBuf + pos, data, firstPart);
     if ((uint32_t)len > firstPart) {
@@ -277,7 +364,7 @@ void sendToC6(const char* cmd, const char* target, int value, const char* event 
   C6Serial.println();
 }
 
-// --- GENERARE TON STEREO PWM CU RAMPĂ FADE-IN / FADE-OUT DE 5 MS ---
+// --- GENERARE TON STEREO PWM CU RAMPĂ FADE-IN / FADE-OUT DE 5 MS (PRIN TIMER HARDWARE 24 kHz) ---
 void playTonePWM(float freqHz, uint32_t durationMs, uint8_t channel) {
   if (!audioReady || durationMs == 0) return;
 
@@ -287,9 +374,9 @@ void playTonePWM(float freqHz, uint32_t durationMs, uint8_t channel) {
 
   const float phaseInc = (2.0f * (float)M_PI * freqHz) / (float)SAMPLE_RATE;
   float phase = 0.0f;
-  int64_t startUs = esp_timer_get_time();
 
   for (uint32_t i = 0; i < totalSamples; i++) {
+    isrAmpCache = currentAmplitude();
     float env = 1.0f;
     if (fadeSamples > 0) {
       if (i < fadeSamples) {
@@ -299,23 +386,19 @@ void playTonePWM(float freqHz, uint32_t durationMs, uint8_t channel) {
       }
     }
 
-    float amp = (float)currentAmplitude() * env;
-    int sample = clampPwmDuty(PWM_MID + (int)(sinf(phase) * amp));
-
-    ledcWrite(PIN_AUDIO_L, (channel == 0 || channel == 2) ? sample : PWM_MID);
-    ledcWrite(PIN_AUDIO_R, (channel == 1 || channel == 2) ? sample : PWM_MID);
+    int16_t s = (int16_t)(sinf(phase) * env * 30000.0f);
+    int16_t sL = (channel == 0 || channel == 2) ? s : 0;
+    int16_t sR = (channel == 1 || channel == 2) ? s : 0;
+    pushIsrFrameBlocking(sL, sR);
 
     phase += phaseInc;
     if (phase >= 2.0f * (float)M_PI) phase -= 2.0f * (float)M_PI;
-
-    int64_t targetUs = startUs + ((int64_t)(i + 1) * 1000000LL) / SAMPLE_RATE;
-    while (esp_timer_get_time() < targetUs) {}
-
-    if ((i & 511U) == 0) taskYIELD();
   }
 
-  ledcWrite(PIN_AUDIO_L, PWM_MID);
-  ledcWrite(PIN_AUDIO_R, PWM_MID);
+  // Așteaptă golirea FIFO-ului ISR ca să termine tonul curat
+  while ((isrWriteFrame - isrReadFrame) > 0) {
+    vTaskDelay(pdMS_TO_TICKS(2));
+  }
 }
 
 // --- REDARE FIȘIER .WAV (PCM 8/16-BIT) DIN LITTLEFS ÎNCĂRCAT ÎN PSRAM ---
@@ -389,49 +472,67 @@ void playWavFromLittleFS(const char* path) {
 
   uint32_t bytesPerFrame = (uint32_t)numChannels * (bitsPerSample / 8U);
   uint32_t totalFrames = dataSize / bytesPerFrame;
-  uint32_t fadeFrames = (wavSampleRate * TONE_FADE_MS) / 1000;
-  if (fadeFrames * 2 > totalFrames) fadeFrames = totalFrames / 2;
+  uint32_t outFrames = (uint32_t)(((uint64_t)totalFrames * SAMPLE_RATE) / wavSampleRate);
+  if (outFrames == 0) {
+    free(buf);
+    return;
+  }
+  uint32_t fadeFrames = (SAMPLE_RATE * TONE_FADE_MS) / 1000;
+  if (fadeFrames * 2 > outFrames) fadeFrames = outFrames / 2;
 
-  Serial.printf("[WAV] Redare %s din %s (%u ch, %lu Hz, %u-bit)\n",
+  Serial.printf("[WAV] Redare %s din %s (%u ch, %lu Hz -> 24 kHz HW timer, %u-bit)\n",
                 path, usedPsram ? "PSRAM" : "RAM",
                 numChannels, (unsigned long)wavSampleRate, bitsPerSample);
 
-  int64_t startUs = esp_timer_get_time();
-  for (uint32_t i = 0; i < totalFrames; i++) {
-    const uint8_t* frame = dataPtr + (size_t)i * bytesPerFrame;
-    int32_t sL = 0, sR = 0;
+  auto readSrcSample = [&](uint32_t idx, int32_t& outL, int32_t& outR) {
+    if (idx >= totalFrames) idx = totalFrames - 1;
+    const uint8_t* frame = dataPtr + (size_t)idx * bytesPerFrame;
     if (bitsPerSample == 8) {
-      sL = ((int32_t)frame[0] - 128) << 8;
-      sR = (numChannels == 2) ? (((int32_t)frame[1] - 128) << 8) : sL;
+      outL = ((int32_t)frame[0] - 128) << 8;
+      outR = (numChannels == 2) ? (((int32_t)frame[1] - 128) << 8) : outL;
     } else {
       int16_t vL = 0, vR = 0;
       memcpy(&vL, frame, 2);
       if (numChannels == 2) memcpy(&vR, frame + 2, 2);
       else vR = vL;
-      sL = vL;
-      sR = vR;
+      outL = vL;
+      outR = vR;
     }
+  };
 
-    int32_t amp = currentAmplitude();
+  for (uint32_t oi = 0; oi < outFrames; oi++) {
+    isrAmpCache = currentAmplitude();
+    uint64_t posFixed = ((uint64_t)oi * wavSampleRate * 256ULL) / SAMPLE_RATE;
+    uint32_t idx0 = (uint32_t)(posFixed >> 8);
+    int32_t frac = (int32_t)(posFixed & 0xFFU);
+
+    int32_t l0 = 0, r0 = 0, l1 = 0, r1 = 0;
+    readSrcSample(idx0, l0, r0);
+    readSrcSample(idx0 + 1, l1, r1);
+    int32_t sL = l0 + (((l1 - l0) * frac) >> 8);
+    int32_t sR = r0 + (((r1 - r0) * frac) >> 8);
+
     if (fadeFrames > 0) {
-      if (i < fadeFrames) amp = (amp * (int32_t)i) / (int32_t)fadeFrames;
-      else if (i >= totalFrames - fadeFrames) amp = (amp * (int32_t)(totalFrames - 1 - i)) / (int32_t)fadeFrames;
+      if (oi < fadeFrames) {
+        sL = (sL * (int32_t)oi) / (int32_t)fadeFrames;
+        sR = (sR * (int32_t)oi) / (int32_t)fadeFrames;
+      } else if (oi >= outFrames - fadeFrames) {
+        int32_t rem = (int32_t)(outFrames - 1 - oi);
+        sL = (sL * rem) / (int32_t)fadeFrames;
+        sR = (sR * rem) / (int32_t)fadeFrames;
+      }
     }
 
-    ledcWrite(PIN_AUDIO_L, clampPwmDuty(PWM_MID + ((sL * amp) >> 15)));
-    ledcWrite(PIN_AUDIO_R, clampPwmDuty(PWM_MID + ((sR * amp) >> 15)));
-
-    int64_t targetUs = startUs + ((int64_t)(i + 1) * 1000000LL) / (int64_t)wavSampleRate;
-    while (esp_timer_get_time() < targetUs) {}
-    if ((i & 511U) == 0) taskYIELD();
+    pushIsrFrameBlocking((int16_t)sL, (int16_t)sR);
   }
 
-  ledcWrite(PIN_AUDIO_L, PWM_MID);
-  ledcWrite(PIN_AUDIO_R, PWM_MID);
+  while ((isrWriteFrame - isrReadFrame) > 0) {
+    vTaskDelay(pdMS_TO_TICKS(2));
+  }
   free(buf);
 }
 
-// --- CORE 1: TASK AUDIO DEDICAT (PWM 10-bit @ 78.125 kHz) ---
+// --- CORE 1: TASK AUDIO DEDICAT (PWM 10-bit @ 78.125 kHz + TIMER HARDWARE EXACT 24 kHz) ---
 void audioTask(void* pvParameters) {
   bool clkOk = ledcSetClockSource(LEDC_USE_APB_CLK);
   const uint32_t candidateFreqs[] = {PWM_FREQ_HZ, 78000, 62500};
@@ -439,8 +540,9 @@ void audioTask(void* pvParameters) {
 
   for (size_t idx = 0; idx < 3 && !attached; idx++) {
     uint32_t f = candidateFreqs[idx];
-    bool okL = ledcAttach(PIN_AUDIO_L, f, PWM_RES_BITS);
-    bool okR = okL && ledcAttach(PIN_AUDIO_R, f, PWM_RES_BITS);
+    // Atașare explicită pe canalele hardware 0 (Stânga) și 1 (Dreapta) pentru scriere directă în ISR
+    bool okL = ledcAttachChannel(PIN_AUDIO_L, f, PWM_RES_BITS, 0);
+    bool okR = okL && ledcAttachChannel(PIN_AUDIO_R, f, PWM_RES_BITS, 1);
     if (okL && okR) {
       ledcWrite(PIN_AUDIO_L, PWM_MID);
       ledcWrite(PIN_AUDIO_R, PWM_MID);
@@ -452,23 +554,41 @@ void audioTask(void* pvParameters) {
     }
   }
 
+  if (attached) {
+    // Timer hardware la 20 MHz (divizor exact pe APB 80 MHz și XTAL 40 MHz) / 833 = 24.009,6 Hz (0.04% eroare, 0 jitter)
+    audioTimer = timerBegin(20000000);
+    if (audioTimer) {
+      timerAttachInterrupt(audioTimer, &onAudioTimerIsr);
+      timerAlarm(audioTimer, 833, true, 0);
+    } else {
+      audioTimer = timerBegin(1000000);
+      if (audioTimer) {
+        timerAttachInterrupt(audioTimer, &onAudioTimerIsr);
+        timerAlarm(audioTimer, 42, true, 0);
+      } else {
+        attached = false;
+      }
+    }
+  }
+
   audioReady = attached;
   if (audioReady) {
-    Serial.printf("[AUDIO] PWM 10-bit OK (APB 80MHz): freq=%lu Hz, mid=%d, maxAmp=%ld\n",
-                  (unsigned long)pwmActualFreq, PWM_MID, (long)PWM_MAX_AMP);
+    Serial.printf("[AUDIO] PWM 10-bit HW-Timer OK (APB 80MHz): pwm=%lu Hz, fs=24000 Hz, ring=%lu KB, maxAmp=%ld\n",
+                  (unsigned long)pwmActualFreq, (unsigned long)(ringSize / 1024), (long)PWM_MAX_AMP);
   } else {
-    Serial.printf("[AUDIO] EROARE init PWM! clkOk=%d\n", clkOk);
+    Serial.printf("[AUDIO] EROARE init PWM/Timer! clkOk=%d\n", clkOk);
     for (;;) vTaskDelay(pdMS_TO_TICKS(1000));
   }
 
-  bool playingUdp = false;
-  int64_t startUs = 0;
-  uint64_t framesPlayed = 0;
+  bool playingStream = false;
+  uint32_t lastDiagMs = 0;
 
   for (;;) {
+    isrAmpCache = currentAmplitude();
+
     if (pendingWavFlag) {
       pendingWavFlag = false;
-      playingUdp = false;
+      playingStream = false;
       isPlayingUdp = false;
       char pathCopy[64];
       strncpy(pathCopy, pendingWavPath, sizeof(pathCopy) - 1);
@@ -480,7 +600,7 @@ void audioTask(void* pvParameters) {
     ToneType job = pendingTone;
     if (job != TONE_NONE) {
       pendingTone = TONE_NONE;
-      playingUdp = false;
+      playingStream = false;
       isPlayingUdp = false;
 
       if (job == TONE_STARTUP_TEST) {
@@ -502,57 +622,76 @@ void audioTask(void* pvParameters) {
       continue;
     }
 
-    uint32_t available = writePos - readPos;
-    if (!playingUdp) {
-      if (available >= START_THRESHOLD) {
-        playingUdp = true;
+    uint32_t available = ringUsedBytes();
+    if (!playingStream) {
+      uint32_t thresh = lastAudioFromCloud ? START_THRESHOLD_CLOUD : START_THRESHOLD_UDP;
+      bool shortClipFlush = (available >= 1024) && ((millis() - lastAudioRxMs) >= 250);
+      if (available >= thresh || shortClipFlush) {
+        playingStream = true;
         isPlayingUdp = true;
-        startUs = esp_timer_get_time();
-        framesPlayed = 0;
       } else {
         vTaskDelay(pdMS_TO_TICKS(5));
         continue;
       }
     }
 
-    if (available < 4) {
-      playingUdp = false;
+    // Alimentează FIFO-ul ISR din ring buffer-ul mare (PSRAM -> DRAM intern) în calupuri rapide
+    uint32_t freeFrames = isrFreeFrames();
+    uint32_t availFrames = available >> 2;
+    uint32_t toCopy = (freeFrames < availFrames) ? freeFrames : availFrames;
+    if (toCopy > 256) toCopy = 256;
+
+    if (toCopy > 0) {
+      uint32_t rPos = readPos;
+      uint32_t wF = isrWriteFrame;
+      for (uint32_t n = 0; n < toCopy; n++) {
+        uint32_t rIdx = rPos & ringMask;
+        int16_t sL = 0, sR = 0;
+        memcpy(&sL, ringBuf + rIdx, 2);
+        memcpy(&sR, ringBuf + rIdx + 2, 2);
+        rPos += 4;
+
+        uint32_t fIdx = wF & ISR_FIFO_MASK;
+        isrFifoL[fIdx] = sL;
+        isrFifoR[fIdx] = sR;
+        wF++;
+      }
+      __sync_synchronize();
+      readPos = rPos;
+      isrWriteFrame = wF;
+    }
+
+    // Diagnostic periodic în Serial Monitor în timpul redării
+    uint32_t nowMs = millis();
+    if (nowMs - lastDiagMs >= 5000) {
+      lastDiagMs = nowMs;
+      Serial.printf("[AUDIO] stream=%s rxPkts=%lu rxKB=%lu bufKB=%lu/%lu dropB=%lu underruns=%lu\n",
+                    lastAudioFromCloud ? "CLOUD_WS" : "LAN_UDP",
+                    (unsigned long)udpPacketsRx,
+                    (unsigned long)(udpBytesRx / 1024),
+                    (unsigned long)(ringUsedBytes() / 1024),
+                    (unsigned long)(ringSize / 1024),
+                    (unsigned long)udpBytesDrop,
+                    (unsigned long)audioUnderruns);
+    }
+
+    // Declară underrun doar când s-au golit complet AMBELE buffere (PSRAM + FIFO ISR)
+    if (ringUsedBytes() < 4 && (isrWriteFrame - isrReadFrame) == 0) {
+      playingStream = false;
       isPlayingUdp = false;
-      audioUnderruns = audioUnderruns + 1;
-      ledcWrite(PIN_AUDIO_L, PWM_MID);
-      ledcWrite(PIN_AUDIO_R, PWM_MID);
+      if ((millis() - lastAudioRxMs) < 1500) {
+        audioUnderruns = audioUnderruns + 1;
+      }
       vTaskDelay(pdMS_TO_TICKS(5));
       continue;
     }
 
-    uint32_t idx = readPos & RING_MASK;
-    int16_t sL = 0, sR = 0;
-    memcpy(&sL, ringBuf + idx, 2);
-    memcpy(&sR, ringBuf + idx + 2, 2);
-    __sync_synchronize();
-    readPos += 4;
-
-    int32_t amp = currentAmplitude();
-    ledcWrite(PIN_AUDIO_L, clampPwmDuty(PWM_MID + (((int32_t)sL * amp) >> 15)));
-    ledcWrite(PIN_AUDIO_R, clampPwmDuty(PWM_MID + (((int32_t)sR * amp) >> 15)));
-
-    framesPlayed++;
-    if ((framesPlayed & 1U) == 0) {
-      uint32_t curAvail = writePos - readPos;
-      if (curAvail > 24576) startUs -= 1;
-      else if (curAvail < 3072) startUs += 1;
-    }
-
-    int64_t targetUs = startUs + ((int64_t)framesPlayed * 1000000LL) / SAMPLE_RATE;
-    int64_t nowUs = esp_timer_get_time();
-    if (nowUs - targetUs > 50000) {
-      startUs = nowUs;
-      framesPlayed = 0;
+    // Când FIFO-ul ISR e bine umplut (>50%), dormim 4 ms (0% busy-wait, 0 jitter)
+    if (isrFreeFrames() < (ISR_FIFO_FRAMES / 2)) {
+      vTaskDelay(pdMS_TO_TICKS(4));
     } else {
-      while (esp_timer_get_time() < targetUs) {}
+      vTaskDelay(pdMS_TO_TICKS(1));
     }
-
-    if ((framesPlayed & 511U) == 0) taskYIELD();
   }
 }
 
@@ -875,12 +1014,14 @@ void publishMqttStatus() {
 }
 
 void ensureMqttConnection() {
-  if (WiFi.status() != WL_CONNECTED || mqtt.connected()) return;
+  if (!MQTT_BROKER || MQTT_BROKER[0] == '\0') return;
+  if (WiFi.status() != WL_CONNECTED || mqtt.connected() || isPlayingUdp) return;
   static uint32_t lastAttempt = 0;
   uint32_t now = millis();
-  if (now - lastAttempt < 10000) return;
+  if (now - lastAttempt < 30000) return;
   lastAttempt = now;
 
+  wifiClient.setTimeout(1);
   String clientId = String("cierra-s3-") + deviceShortId;
   if (mqtt.connect(clientId.c_str())) {
     Serial.println("[MQTT] Conectat!");
@@ -948,7 +1089,7 @@ void pollUdpAudio() {
       packetSize = udpAudio.parsePacket();
       continue;
     }
-    if (len > 0) enqueueAudioPcm(pkt, (size_t)len);
+    if (len > 0) enqueueAudioPcm(pkt, (size_t)len, false);
     packetSize = udpAudio.parsePacket();
   }
 }
@@ -993,9 +1134,11 @@ void pollCloudWebSocket() {
     if (cfg.cloudTls) {
       wsTlsClient.setInsecure();
       wsTlsClient.setTimeout(3);
+      wsTlsClient.setNoDelay(true);
       wsClient = &wsTlsClient;
     } else {
       wsPlainClient.setTimeout(3);
+      wsPlainClient.setNoDelay(true);
       wsClient = &wsPlainClient;
     }
 
@@ -1061,8 +1204,13 @@ void pollCloudWebSocket() {
     wsSendFrame(0x09, nullptr, 0);
   }
 
-  static uint8_t wsBuf[1536];
-  while (wsClient->available() >= 2) {
+  static uint8_t wsBuf[8192];
+  int framesHandled = 0;
+  while (wsClient->available() >= 2 && framesHandled < 12) {
+    // Aplică backpressure TCP curat dacă buffer-ul PSRAM de 512 KB e >95% plin (nu aruncăm audio!)
+    if (ringFreeBytes() < 16384) break;
+    framesHandled++;
+
     uint8_t hdr[2];
     if (!wsReadExact(hdr, 2, 100)) { wsDisconnect(); return; }
     uint8_t opcode = hdr[0] & 0x0F;
@@ -1086,6 +1234,7 @@ void pollCloudWebSocket() {
       while (rem > 0) {
         size_t chunk = (rem < sizeof(wsBuf)) ? rem : sizeof(wsBuf);
         if (!wsReadExact(wsBuf, chunk, 250)) { wsDisconnect(); return; }
+        if (opcode == 0x02 && !masked) enqueueAudioPcm(wsBuf, chunk, true);
         rem -= chunk;
       }
       continue;
@@ -1097,7 +1246,7 @@ void pollCloudWebSocket() {
     }
 
     if (opcode == 0x02) {
-      enqueueAudioPcm(wsBuf, payLen);
+      enqueueAudioPcm(wsBuf, payLen, true);
     } else if (opcode == 0x01) {
       wsBuf[payLen] = '\0';
       JsonDocument doc;
@@ -1176,8 +1325,8 @@ void netTask(void* pvParameters) {
 }
 
 void printStatus() {
-  uint32_t bufBytes = writePos - readPos;
-  Serial.printf("[STATUS] mode=%s uuid=%s ssid=%s cloudHost=%s cloud=%d ip=%s pwm=%luHz vol=%ld%% c6=%d udpPkts=%lu buf=%lu\n",
+  uint32_t bufBytes = ringUsedBytes();
+  Serial.printf("[STATUS] mode=%s uuid=%s ssid=%s cloudHost=%s cloud=%d ip=%s pwm=%luHz vol=%ld%% c6=%d pkts=%lu buf=%lu/%luKB dropB=%lu underruns=%lu\n",
                 setupModeActive ? "SETUP_BLE_AP" : "NORMAL",
                 deviceUuid,
                 cfg.wifiSsid.c_str(),
@@ -1188,7 +1337,10 @@ void printStatus() {
                 (long)volumePercent,
                 c6Online,
                 (unsigned long)udpPacketsRx,
-                (unsigned long)bufBytes);
+                (unsigned long)(bufBytes / 1024),
+                (unsigned long)(ringSize / 1024),
+                (unsigned long)udpBytesDrop,
+                (unsigned long)audioUnderruns);
 }
 
 void pollUsbSerial() {
@@ -1246,12 +1398,25 @@ void setup() {
   Serial.printf("[CIERRA] Device UUID: %s | BLE Name: Cierra-%s\n", deviceUuid, deviceShortId);
   Serial.println("[CIERRA] Ține butonul BOOT (GPIO0) 3s sau apasă 'r' în Serial pentru Setup Mode (BLE + Wi-Fi).");
 
+  // Alocare ring buffer mare de 512 KB în PSRAM (fallback 64 KB RAM intern)
+  ringBuf = (uint8_t*)ps_malloc(RING_SIZE_PSRAM);
+  if (ringBuf) {
+    ringSize = RING_SIZE_PSRAM;
+  } else {
+    ringBuf = (uint8_t*)malloc(RING_SIZE_FALLBACK);
+    ringSize = ringBuf ? RING_SIZE_FALLBACK : 0;
+  }
+  ringMask = (ringSize > 0) ? (ringSize - 1) : 0;
+  Serial.printf("[MEM] Audio Ring Buffer: %lu KB (%s)\n",
+                (unsigned long)(ringSize / 1024),
+                (ringSize == RING_SIZE_PSRAM) ? "PSRAM 8MB" : "RAM intern");
+
   littleFsReady = LittleFS.begin(true);
   C6Serial.begin(115200, SERIAL_8N1, PIN_UART_RX, PIN_UART_TX);
   sendToC6("ping", "c6", 1);
 
-  // Task Audio dedicat pe Core 1 (activ în ambele moduri)
-  xTaskCreatePinnedToCore(audioTask, "AudioPWM", 6144, nullptr, tskIDLE_PRIORITY, nullptr, 1);
+  // Task Audio dedicat pe Core 1 la prioritate 2 (peste loopTask) — alimentează timer-ul HW 24 kHz
+  xTaskCreatePinnedToCore(audioTask, "AudioPWM", 6144, nullptr, 2, nullptr, 1);
 
   if (cfg.wifiSsid.isEmpty()) {
     startSetupMode();

@@ -28,7 +28,10 @@ except Exception:
 
 AUDIO_SAMPLE_RATE = 24000
 AUDIO_CHANNELS = 2
-CHUNK_BYTES = 1024  # 256 stereo 16-bit frames (~10.67 ms) per packet
+CHUNK_BYTES = 1024      # 256 stereo 16-bit frames (~10.67 ms) per LAN UDP datagram
+WS_CHUNK_BYTES = 4096   # 1024 stereo 16-bit frames (~42.67 ms) per Cloud WebSocket frame (4x mai puțin overhead TLS)
+WS_MUSIC_PREROLL = 57344  # ~600 ms burst inițial pentru umplerea rapidă a buffer-ului PSRAM de pe ESP32-S3
+WS_TTS_PREROLL = 294912   # ~3.07 s burst pentru TTS: o propoziție întreagă intră instant în PSRAM fără întreruperi
 DISCOVER_REQ = b"CIERRA_DISCOVER"
 
 
@@ -150,7 +153,7 @@ class SpeakerWsHub:
         except Exception:
             return False
 
-    def send_bytes_sync(self, uuid_str: str, data: bytes, timeout: float = 0.5) -> bool:
+    def send_bytes_sync(self, uuid_str: str, data: bytes, timeout: float = 2.0) -> bool:
         conn = self.get(uuid_str)
         if not conn:
             return False
@@ -380,16 +383,37 @@ class AudioStreamManager:
         t.start()
 
     def _scale_pcm(self, chunk: bytes) -> bytes:
-        gain = self._gain
-        if abs(gain - 1.0) < 0.02:
-            return chunk
-        samples = np.frombuffer(chunk, dtype="<i2").astype(np.float32) * gain
+        # Volumul este reglat hardware pe ESP32-S3 (volumePercent); păstrăm dinamica completă pe 16-bit
+        return chunk
+
+    @staticmethod
+    def _apply_fade_pcm(pcm_bytes: bytes, fade_ms: int = 8) -> bytes:
+        """Apply smooth 8 ms fade-in and fade-out to 24 kHz stereo s16le PCM to eliminate clicks."""
+        usable = len(pcm_bytes) & ~3
+        if usable < 16:
+            return pcm_bytes[:usable]
+        samples = np.frombuffer(pcm_bytes[:usable], dtype="<i2").reshape(-1, 2).astype(np.float32)
+        fade_frames = min((AUDIO_SAMPLE_RATE * fade_ms) // 1000, len(samples) // 2)
+        if fade_frames > 1:
+            ramp = np.linspace(0.0, 1.0, fade_frames, dtype=np.float32)[:, None]
+            samples[:fade_frames] *= ramp
+            samples[-fade_frames:] *= ramp[::-1]
         return np.clip(samples, -32768.0, 32767.0).astype("<i2").tobytes()
+
+    @staticmethod
+    def _read_exact(stream, size: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < size:
+            part = stream.read(size - len(buf))
+            if not part:
+                break
+            buf.extend(part)
+        return bytes(buf)
 
     @staticmethod
     def _send_audio_chunk(sock: socket.socket | None, speaker_uuid: str, ip: str, audio_port: int, packet: bytes) -> bool:
         if ws_hub.is_connected(speaker_uuid):
-            return ws_hub.send_bytes_sync(speaker_uuid, packet, timeout=0.4)
+            return ws_hub.send_bytes_sync(speaker_uuid, packet, timeout=2.0)
         if sock is not None and ip and ip != "cloud-ws":
             sock.sendto(packet, (ip, audio_port))
             return True
@@ -440,19 +464,22 @@ class AudioStreamManager:
         with self._lock:
             self._ffmpeg_proc = proc
 
-        chunk_dt = (CHUNK_BYTES // 4) / float(AUDIO_SAMPLE_RATE)  # ~10.667 ms
-
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                use_ws = ws_hub.is_connected(speaker_uuid)
+                chunk_size = WS_CHUNK_BYTES if use_ws else CHUNK_BYTES
+                chunk_dt = (chunk_size // 4) / float(AUDIO_SAMPLE_RATE)
+                preroll_left = WS_MUSIC_PREROLL if use_ws else (CHUNK_BYTES * 16)
                 next_tick = time.perf_counter()
                 assert proc.stdout is not None
                 while not self._stop_event.is_set():
                     if self._pause_event.is_set() or self._tts_active.is_set():
                         time.sleep(0.05)
+                        preroll_left = WS_MUSIC_PREROLL if ws_hub.is_connected(speaker_uuid) else (CHUNK_BYTES * 16)
                         next_tick = time.perf_counter()
                         continue
 
-                    data = proc.stdout.read(CHUNK_BYTES)
+                    data = self._read_exact(proc.stdout, chunk_size)
                     if not data:
                         break
                     usable = len(data) & ~3
@@ -462,12 +489,17 @@ class AudioStreamManager:
                     packet = self._scale_pcm(data[:usable])
                     self._send_audio_chunk(sock, speaker_uuid, ip, audio_port, packet)
 
-                    next_tick += chunk_dt
-                    sleep_s = next_tick - time.perf_counter()
-                    if sleep_s > 0:
-                        time.sleep(sleep_s)
-                    elif sleep_s < -0.15:
+                    if preroll_left > 0:
+                        preroll_left -= usable
+                        time.sleep(0.002)
                         next_tick = time.perf_counter()
+                    else:
+                        next_tick += (usable // 4) / float(AUDIO_SAMPLE_RATE)
+                        sleep_s = next_tick - time.perf_counter()
+                        if sleep_s > 0:
+                            time.sleep(sleep_s)
+                        elif sleep_s < -0.25:
+                            next_tick = time.perf_counter()
         except Exception as exc:
             with self._lock:
                 self._last_error = str(exc)
@@ -496,28 +528,42 @@ class AudioStreamManager:
         speaker_uuid = speaker.get("uuid", "")
         ip = (speaker.get("ip") or "").strip()
         audio_port = int(speaker.get("audio_port", 4444))
+        clean_pcm = self._apply_fade_pcm(pcm_bytes, fade_ms=8)
 
         def _worker() -> None:
             with self._tts_lock:
                 self._tts_active.set()
                 time.sleep(0.12)
-                chunk_dt = (CHUNK_BYTES // 4) / float(AUDIO_SAMPLE_RATE)
+                use_ws = ws_hub.is_connected(speaker_uuid)
+                chunk_size = WS_CHUNK_BYTES if use_ws else CHUNK_BYTES
+                chunk_dt = (chunk_size // 4) / float(AUDIO_SAMPLE_RATE)
+                preroll_budget = WS_TTS_PREROLL if use_ws else (CHUNK_BYTES * 20)
                 try:
                     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-                        usable = len(pcm_bytes) & ~3
+                        usable = len(clean_pcm) & ~3
+                        sent_bytes = 0
                         next_tick = time.perf_counter()
-                        for off in range(0, usable, CHUNK_BYTES):
-                            self._send_audio_chunk(sock, speaker_uuid, ip, audio_port, pcm_bytes[off : off + CHUNK_BYTES])
-                            next_tick += chunk_dt
-                            sleep_s = next_tick - time.perf_counter()
-                            if sleep_s > 0:
-                                time.sleep(sleep_s)
-                            elif sleep_s < -0.15:
+                        for off in range(0, usable, chunk_size):
+                            pkt = clean_pcm[off : off + chunk_size]
+                            if not self._send_audio_chunk(sock, speaker_uuid, ip, audio_port, pkt):
+                                break
+                            sent_bytes += len(pkt)
+                            if sent_bytes <= preroll_budget:
+                                # Umple rapid buffer-ul PSRAM de pe ESP32-S3 (fără întreruperi de rețea)
+                                time.sleep(0.003)
                                 next_tick = time.perf_counter()
-                        silence = b"\x00" * CHUNK_BYTES
-                        for _ in range(10):
+                            else:
+                                next_tick += (len(pkt) // 4) / float(AUDIO_SAMPLE_RATE)
+                                sleep_s = next_tick - time.perf_counter()
+                                if sleep_s > 0:
+                                    time.sleep(sleep_s)
+                                elif sleep_s < -0.25:
+                                    next_tick = time.perf_counter()
+                        # Mic tail de liniște (160 ms) pentru oprire curată
+                        silence = b"\x00" * chunk_size
+                        for _ in range(4 if use_ws else 12):
                             self._send_audio_chunk(sock, speaker_uuid, ip, audio_port, silence)
-                            time.sleep(chunk_dt)
+                            time.sleep(0.005)
                 finally:
                     self._tts_active.clear()
 
