@@ -517,11 +517,13 @@ async def api_chat_send(body: ChatSendRequest, user: dict[str, Any] = Depends(re
     speaker = database.get_primary_speaker(user["id"])
 
     try:
-        reply_text, actions = await groq_service.run_groq_chat(user["id"], body.message, settings, speaker)
+        reply_text, actions, used_model = await groq_service.run_groq_chat(user["id"], body.message, settings, speaker)
+    except groq_service.GroqApiError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        raise HTTPException(status_code=502, detail=f"Eroare neașteptată chat: {exc}") from exc
 
     tts_clip_id = ""
     tts_sent_to_speaker = False
@@ -543,6 +545,7 @@ async def api_chat_send(body: ChatSendRequest, user: dict[str, Any] = Depends(re
     return {
         "user_message": user_msg,
         "assistant_message": assistant_msg,
+        "used_model": used_model,
         "tts_clip_url": f"/api/tts/{tts_clip_id}" if tts_clip_id else "",
         "tts_sent_to_speaker": tts_sent_to_speaker,
         "tts_error": tts_error,
@@ -559,7 +562,23 @@ def api_get_tts(clip_id: str):
     return Response(content=mp3, media_type="audio/mpeg")
 
 
-# --- SETTINGS ROUTES ---
+# --- SETTINGS & LIVE GROQ MODELS ROUTES ---
+@app.get("/api/groq/models")
+async def api_groq_models(refresh: bool = Query(default=False), user: dict[str, Any] = Depends(require_user)):
+    s = database.get_user_settings(user["id"])
+    info = await groq_service.fetch_available_models(s["groq_api_key"], force_refresh=refresh)
+    selected = groq_service.pick_best_default_model(info["models"], s["groq_model"])
+    if info["source"] == "groq_live" and selected and selected != s["groq_model"]:
+        database.update_user_settings(user["id"], groq_model=selected)
+    return {
+        "models": info["models"],
+        "selected_model": selected,
+        "source": info["source"],
+        "key_valid": info["key_valid"],
+        "error": info["error"],
+    }
+
+
 @app.get("/api/settings")
 def api_get_settings(user: dict[str, Any] = Depends(require_user)):
     s = database.get_user_settings(user["id"])
@@ -573,20 +592,31 @@ def api_get_settings(user: dict[str, Any] = Depends(require_user)):
 
 
 @app.put("/api/settings")
-def api_put_settings(body: SettingsUpdateRequest, user: dict[str, Any] = Depends(require_user)):
+async def api_put_settings(body: SettingsUpdateRequest, user: dict[str, Any] = Depends(require_user)):
+    clean_key = groq_service.sanitize_api_key(body.groq_api_key) if body.groq_api_key is not None else None
     s = database.update_user_settings(
         user["id"],
-        groq_api_key=body.groq_api_key,
+        groq_api_key=clean_key,
         groq_model=body.groq_model,
         tts_voice=body.tts_voice,
         tts_enabled=body.tts_enabled,
     )
+    models_info = await groq_service.fetch_available_models(
+        s["groq_api_key"], force_refresh=bool(clean_key)
+    )
+    selected = groq_service.pick_best_default_model(models_info["models"], s["groq_model"])
+    if models_info["source"] == "groq_live" and selected and selected != s["groq_model"]:
+        s = database.update_user_settings(user["id"], groq_model=selected)
     return {
         "has_groq_key": s["has_groq_key"],
         "groq_key_preview": (s["groq_api_key"][:7] + "..." + s["groq_api_key"][-4:]) if len(s["groq_api_key"]) > 12 else "",
         "groq_model": s["groq_model"],
         "tts_voice": s["tts_voice"],
         "tts_enabled": s["tts_enabled"],
+        "models": models_info["models"],
+        "models_source": models_info["source"],
+        "key_valid": models_info["key_valid"],
+        "models_error": models_info["error"],
     }
 
 

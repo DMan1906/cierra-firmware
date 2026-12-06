@@ -19,7 +19,7 @@ function showToast(msg, isError = false) {
   el.classList.toggle("error", isError);
   el.classList.remove("hidden");
   clearTimeout(el._t);
-  el._t = setTimeout(() => el.classList.add("hidden"), 3200);
+  el._t = setTimeout(() => el.classList.add("hidden"), isError ? 5500 : 3200);
 }
 
 async function api(path, options = {}) {
@@ -195,7 +195,7 @@ function renderChat() {
   list.innerHTML = "";
   for (const msg of state.messages) {
     const div = document.createElement("div");
-    div.className = `msg ${msg.role}`;
+    div.className = `msg ${msg.isError ? "error-bubble" : msg.role}`;
     const textEl = document.createElement("div");
     textEl.textContent = msg.content;
     div.appendChild(textEl);
@@ -248,6 +248,56 @@ function renderMusicStatus() {
   $("mini-toggle").textContent = st.paused ? "▶" : "❚❚";
 }
 
+// --- LIVE GROQ FREE MODELS ---
+function renderGroqModels(models, selectedModel, source, keyValid, errorMsg) {
+  const sel = $("set-groq-model");
+  const meta = $("groq-models-meta");
+  const list = Array.isArray(models) && models.length ? models : [];
+  sel.innerHTML = "";
+  for (const m of list) {
+    const opt = document.createElement("option");
+    opt.value = m.id;
+    opt.textContent = m.label || m.id;
+    sel.appendChild(opt);
+  }
+  if (selectedModel && list.some((m) => m.id === selectedModel)) {
+    sel.value = selectedModel;
+  } else if (list.length) {
+    sel.value = list[0].id;
+  }
+
+  meta.classList.remove("ok", "err");
+  if (source === "groq_live" && keyValid) {
+    meta.classList.add("ok");
+    meta.textContent = `✓ ${list.length} modele gratuite încărcate live de pe Groq (cele mai noi primele)`;
+  } else if (errorMsg) {
+    meta.classList.add("err");
+    meta.textContent = errorMsg;
+  } else {
+    meta.textContent = "Listă implicită — salvează cheia Groq API pentru lista live.";
+  }
+}
+
+async function loadGroqModels(forceRefresh = false, showFeedback = false) {
+  const btn = $("refresh-groq-models");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api(`/api/groq/models?refresh=${forceRefresh ? "true" : "false"}`);
+    renderGroqModels(res.models, res.selected_model, res.source, res.key_valid, res.error);
+    if (showFeedback) {
+      if (res.source === "groq_live") {
+        showToast(`Actualizat: ${res.models.length} modele gratuite live de pe Groq!`);
+      } else if (res.error) {
+        showToast(res.error, true);
+      }
+    }
+  } catch (err) {
+    if (showFeedback) showToast(err.message, true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 // --- DATA LOADING ---
 async function refreshAll() {
   const [spRes, devRes, chatRes, setRes, musRes] = await Promise.all([
@@ -264,7 +314,6 @@ async function refreshAll() {
   state.musicStatus = musRes.status;
 
   $("groq-key-status").textContent = setRes.has_groq_key ? `(activă: ${setRes.groq_key_preview})` : "(neconfigurată)";
-  $("set-groq-model").value = setRes.groq_model || "llama-3.3-70b-versatile";
   $("set-tts-voice").value = setRes.tts_voice || "ro-RO-AlinaNeural";
   $("set-tts-enabled").checked = Boolean(setRes.tts_enabled);
 
@@ -272,6 +321,8 @@ async function refreshAll() {
   renderDevices();
   renderChat();
   renderMusicStatus();
+
+  loadGroqModels(false, false);
 
   if (state.speaker) {
     pingSpeaker(true);
@@ -305,6 +356,12 @@ async function sendChatMessage(text) {
     const res = await api("/api/chat/send", { method: "POST", body: JSON.stringify({ message: msg }) });
     state.messages[pendingIdx - 1] = res.user_message;
     state.messages[pendingIdx] = res.assistant_message;
+    if (res.used_model && $("set-groq-model").value !== res.used_model) {
+      const sel = $("set-groq-model");
+      if ([...sel.options].some((o) => o.value === res.used_model)) {
+        sel.value = res.used_model;
+      }
+    }
     if (res.devices) {
       state.devices = res.devices;
       renderDevices();
@@ -320,7 +377,12 @@ async function sendChatMessage(text) {
       showToast(`TTS: ${res.tts_error}`, true);
     }
   } catch (err) {
-    state.messages.splice(pendingIdx, 1);
+    state.messages[pendingIdx] = {
+      role: "assistant",
+      content: `⚠️ ${err.message}`,
+      actions: [],
+      isError: true,
+    };
     renderChat();
     showToast(err.message, true);
   }
@@ -825,10 +887,12 @@ $("wiz-ble-step2").addEventListener("submit", async (e) => {
   }
 });
 
+$("refresh-groq-models").addEventListener("click", () => loadGroqModels(true, true));
+
 $("settings-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const payload = {
-    groq_model: $("set-groq-model").value,
+    groq_model: $("set-groq-model").value || undefined,
     tts_voice: $("set-tts-voice").value,
     tts_enabled: $("set-tts-enabled").checked,
   };
@@ -838,7 +902,16 @@ $("settings-form").addEventListener("submit", async (e) => {
     const res = await api("/api/settings", { method: "PUT", body: JSON.stringify(payload) });
     $("set-groq-key").value = "";
     $("groq-key-status").textContent = res.has_groq_key ? `(activă: ${res.groq_key_preview})` : "(neconfigurată)";
-    showToast("Setări salvate!");
+    if (Array.isArray(res.models)) {
+      renderGroqModels(res.models, res.groq_model, res.models_source, res.key_valid, res.models_error);
+    }
+    if (res.has_groq_key && res.key_valid === false && res.models_error) {
+      showToast(res.models_error, true);
+    } else if (res.models_source === "groq_live") {
+      showToast(`Setări salvate! Încărcate ${res.models.length} modele gratuite live.`);
+    } else {
+      showToast("Setări salvate!");
+    }
   } catch (err) {
     showToast(err.message, true);
   }

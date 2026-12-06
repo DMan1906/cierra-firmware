@@ -599,3 +599,31 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
   background: rgba(52, 211, 153, 0.18);
 }
 @keyframes spin { to { transform: rotate(360deg); } }
+
+/* Live Groq Model Selector & Inline Chat Errors */
+.field-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.btn.tiny {
+  padding: 4px 10px;
+  font-size: 0.74rem;
+  border-radius: 9px;
+}
+.models-meta {
+  font-size: 0.76rem;
+  color: var(--muted);
+  margin-top: 2px;
+  min-height: 16px;
+}
+.models-meta.ok { color: var(--success); }
+.models-meta.err { color: var(--danger); }
+.msg.error-bubble {
+  align-self: flex-start;
+  background: rgba(248, 113, 113, 0.12);
+  border: 1px solid rgba(248, 113, 113, 0.4);
+  color: #fecaca;
+  border-bottom-left-radius: 5px;
+}
