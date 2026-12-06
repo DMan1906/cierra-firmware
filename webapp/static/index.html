@@ -71,9 +71,11 @@
       <!-- TAB 1: CHATBOT (GROQ + TTS) -->
       <main id="tab-chat" class="tab-panel active">
         <div class="quick-chips" id="quick-chips">
+          <button class="chip" data-prompt="Cum e vremea azi în București?">Vremea</button>
           <button class="chip" data-prompt="Aprinde lampa">Aprinde lampa</button>
-          <button class="chip" data-prompt="Stinge lumina">Stinge lumina</button>
-          <button class="chip" data-prompt="Pune muzică lofi relaxantă">Muzică lofi</button>
+          <button class="chip" data-prompt="Stinge lampa">Stinge lampa</button>
+          <button class="chip" data-prompt="Pune o piesă relaxantă">Pune muzică</button>
+          <button class="chip" data-prompt="Dă volumul la 60%">Volum 60%</button>
           <button class="chip" data-prompt="Oprește muzica">Oprește muzica</button>
         </div>
 
@@ -137,7 +139,21 @@
             <h2>Dispozitive anexe</h2>
             <p class="muted">Noduri XIAO ESP32-C6 controlate prin ESP-NOW</p>
           </div>
-          <button id="open-add-device" class="btn primary compact" type="button">+ Adaugă</button>
+          <div style="display:flex;gap:6px;flex-shrink:0">
+            <button id="scan-devices-btn" class="btn ghost compact" type="button">Scanează</button>
+            <button id="open-add-device" class="btn primary compact" type="button">+ Adaugă</button>
+          </div>
+        </div>
+
+        <div id="discovered-devices-card" class="card hidden">
+          <div class="card-head" style="margin-bottom:8px">
+            <div>
+              <h3 style="margin:0">Dispozitive găsite în apropiere</h3>
+              <p class="muted">Atinge Asociază pentru a le adăuga instant în cont</p>
+            </div>
+            <button id="close-discovered-devices" class="icon-btn" style="width:30px;height:30px;font-size:0.78rem" type="button" aria-label="Închide">✕</button>
+          </div>
+          <div id="discovered-devices-list" class="discovered-list" style="margin-bottom:0"></div>
         </div>
 
         <div id="devices-grid" class="devices-grid"></div>
@@ -304,8 +320,12 @@
       <div class="bottom-sheet">
         <div class="sheet-handle"></div>
         <div class="card-head">
-          <h3>Adaugă dispozitiv anexă</h3>
+          <h3>Asociază dispozitiv anexă</h3>
           <button id="close-device-modal" class="icon-btn" type="button" aria-label="Închide">✕</button>
+        </div>
+        <div style="margin-bottom:12px">
+          <button id="modal-scan-devices-btn" class="btn ghost full compact" type="button">🔍 Scanează lămpi XIAO C6 din apropiere</button>
+          <div id="modal-discovered-list" class="discovered-list hidden" style="margin-top:8px;margin-bottom:0"></div>
         </div>
         <form id="add-device-form">
           <label class="field">
@@ -328,10 +348,10 @@
             </label>
           </div>
           <label class="field">
-            <span>Adresă MAC XIAO C6 (opțional)</span>
+            <span>Adresă MAC XIAO C6 (completată automat la scanare)</span>
             <input id="dev-mac" type="text" placeholder="AA:BB:CC:DD:EE:FF" />
           </label>
-          <button class="btn primary full" type="submit">Salvează și sincronizează cu boxa</button>
+          <button class="btn primary full" type="submit">Asociază și sincronizează cu boxa</button>
         </form>
       </div>
     </div>

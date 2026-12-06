@@ -186,7 +186,7 @@ function renderSpeaker() {
 function renderDevices() {
   const grid = $("devices-grid");
   if (!state.devices.length) {
-    grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1">Nu ai încă dispozitive anexe.<br/>Apasă <strong>+ Adaugă</strong> pentru o lampă XIAO ESP32-C6.</div>`;
+    grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1">Nu ai încă dispozitive anexe asociate.<br/>Alimentează lampa XIAO ESP32-C6 și apasă <strong>Scanează</strong> pentru asociere rapidă cu 1 tap.</div>`;
     return;
   }
   grid.innerHTML = "";
@@ -200,7 +200,7 @@ function renderDevices() {
       </div>
       <div>
         <div class="tile-name"></div>
-        <div class="tile-slug">ESP-NOW: ${dev.slug}</div>
+        <div class="tile-slug">ESP-NOW: ${dev.slug}${dev.mac_address ? ` • ${dev.mac_address.slice(-5)}` : ""}</div>
       </div>
       <div class="tile-actions">
         <button class="btn ${dev.state ? "ghost" : "primary"} compact" data-toggle="${dev.id}">
@@ -218,7 +218,7 @@ function renderDevices() {
 function renderChat() {
   const list = $("chat-list");
   if (!state.messages.length) {
-    list.innerHTML = `<div class="empty-state">Salut! Sunt <strong>Cierra</strong>.<br/>Îmi poți spune să aprind/sting dispozitivele tale, să pun muzică din YouTube Music sau să îți răspund vocal pe boxă.</div>`;
+    list.innerHTML = `<div class="empty-state">Salut! Sunt <strong>Cierra</strong>.<br/>Îmi poți cere să pun muzică, să reglez volumul, să aprind sau sting lampa, ori mă poți întreba despre vreme, oră și orice subiect general.</div>`;
     return;
   }
   list.innerHTML = "";
@@ -271,14 +271,15 @@ function renderMusicStatus() {
   if (!active) return;
 
   const t = st.track;
+  const subLabel = st.queued ? "Pornește după răspunsul vocal..." : (st.paused ? "În pauză" : t.artist);
   $("now-thumb").src = t.thumbnail || "";
   $("now-title").textContent = t.title;
-  $("now-artist").textContent = t.artist;
+  $("now-artist").textContent = st.queued ? subLabel : t.artist;
   $("now-toggle-btn").textContent = st.paused ? "▶" : "❚❚";
 
   $("mini-thumb").src = t.thumbnail || "";
   $("mini-title").textContent = t.title;
-  $("mini-artist").textContent = st.paused ? "În pauză" : t.artist;
+  $("mini-artist").textContent = subLabel;
   $("mini-toggle").textContent = st.paused ? "▶" : "❚❚";
 }
 
@@ -416,6 +417,10 @@ async function sendChatMessage(text) {
       state.devices = res.devices;
       renderDevices();
     }
+    if (res.speaker) {
+      state.speaker = res.speaker;
+      renderSpeaker();
+    }
     if (res.music_status) {
       state.musicStatus = res.music_status;
       renderMusicStatus();
@@ -544,8 +549,102 @@ $("mini-toggle").addEventListener("click", toggleMusicPause);
 $("now-stop-btn").addEventListener("click", stopMusic);
 $("mini-stop").addEventListener("click", stopMusic);
 
-// --- DEVICES EVENTS ---
-$("open-add-device").addEventListener("click", () => $("device-modal").classList.remove("hidden"));
+// --- DEVICES EVENTS & 1-TAP ESP-NOW DISCOVERY ---
+function openDeviceModalWithNode(node = null) {
+  $("add-device-form").reset();
+  $("modal-discovered-list").classList.add("hidden");
+  $("modal-discovered-list").innerHTML = "";
+  if (node) {
+    const niceName = node.slug && node.slug !== "lampa"
+      ? node.slug.replace(/[_-]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase())
+      : "Lampă";
+    $("dev-name").value = niceName;
+    $("dev-type").value = "lamp";
+    $("dev-slug").value = "";
+    $("dev-slug").placeholder = slugPreview(niceName);
+    $("dev-mac").value = node.mac || "";
+  }
+  $("device-modal").classList.remove("hidden");
+  setTimeout(() => $("dev-name").focus(), 120);
+}
+
+async function scanNearbyAccessoryNodes(targetListEl, inModal = false) {
+  if (!inModal) {
+    $("discovered-devices-card").classList.remove("hidden");
+  }
+  targetListEl.classList.remove("hidden");
+  targetListEl.innerHTML = `<div class="muted">Scanez nodurile XIAO ESP32-C6 din cameră prin boxa Cierra...</div>`;
+
+  try {
+    const res = await api("/api/devices/discover", { method: "POST" });
+    const nodes = res.nodes || [];
+    if (!nodes.length) {
+      targetListEl.innerHTML = `<div class="muted">Nu am detectat nicio lampă XIAO ESP32-C6 în apropiere. Asigură-te că lampa este alimentată și că boxa Cierra este online.</div>`;
+      return;
+    }
+
+    targetListEl.innerHTML = "";
+    for (const node of nodes) {
+      const row = document.createElement("div");
+      row.className = "disc-item";
+      const info = document.createElement("div");
+      info.style.minWidth = "0";
+      const title = document.createElement("div");
+      title.style.fontSize = "0.86rem";
+      title.style.fontWeight = "700";
+      title.textContent = node.already_paired
+        ? `${node.paired_device_name} (asociat)`
+        : `Lampă XIAO C6 (${node.slug || "lampa"})`;
+      const sub = document.createElement("div");
+      sub.className = "tile-slug";
+      sub.textContent = `${node.mac || "MAC auto"} • ${node.state ? "APRINS" : "STINS"}`;
+      info.appendChild(title);
+      info.appendChild(sub);
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `btn ${node.already_paired ? "ghost" : "primary"} compact`;
+      btn.textContent = node.already_paired ? "Resincronizează" : (inModal ? "Selectează" : "Asociază");
+      btn.addEventListener("click", async () => {
+        if (node.already_paired && node.paired_device_id) {
+          try {
+            await api(`/api/devices/${node.paired_device_id}/pair`, { method: "POST" });
+            showToast(`Pairing retrimis către „${node.paired_device_name}”.`);
+          } catch (err) {
+            showToast(err.message, true);
+          }
+          return;
+        }
+        if (inModal) {
+          if (!$("dev-name").value.trim()) $("dev-name").value = "Lampă";
+          $("dev-mac").value = node.mac || "";
+          $("dev-slug").placeholder = slugPreview($("dev-name").value);
+          showToast(`Selectat nod ${node.mac || node.slug} — apasă Asociază.`);
+        } else {
+          openDeviceModalWithNode(node);
+        }
+      });
+
+      row.appendChild(info);
+      row.appendChild(btn);
+      targetListEl.appendChild(row);
+    }
+  } catch (err) {
+    targetListEl.innerHTML = `<div class="muted">⚠️ ${err.message}</div>`;
+    showToast(err.message, true);
+  }
+}
+
+$("scan-devices-btn").addEventListener("click", () => {
+  scanNearbyAccessoryNodes($("discovered-devices-list"), false);
+});
+$("close-discovered-devices").addEventListener("click", () => {
+  $("discovered-devices-card").classList.add("hidden");
+});
+$("modal-scan-devices-btn").addEventListener("click", () => {
+  scanNearbyAccessoryNodes($("modal-discovered-list"), true);
+});
+$("open-add-device").addEventListener("click", () => openDeviceModalWithNode(null));
 $("close-device-modal").addEventListener("click", () => $("device-modal").classList.add("hidden"));
 $("dev-name").addEventListener("input", (e) => {
   $("dev-slug").placeholder = slugPreview(e.target.value);
@@ -567,7 +666,14 @@ $("add-device-form").addEventListener("submit", async (e) => {
     renderDevices();
     $("add-device-form").reset();
     $("device-modal").classList.add("hidden");
-    showToast(res.synced_to_speaker ? `Adăugat și sincronizat cu boxa (${res.device.slug}).` : `Adăugat (${res.device.slug}).`);
+    $("discovered-devices-card").classList.add("hidden");
+    if (res.paired_over_air) {
+      showToast(`Asociat prin ESP-NOW și salvat în lampă (${res.device.slug})!`);
+    } else if (res.synced_to_speaker) {
+      showToast(`Adăugat și sincronizat cu boxa (${res.device.slug}).`);
+    } else {
+      showToast(`Adăugat (${res.device.slug}).`);
+    }
   } catch (err) {
     showToast(err.message, true);
   }

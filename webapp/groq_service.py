@@ -1,12 +1,14 @@
-"""Groq LLM chatbot with dynamic free-model discovery, automatic failover, and smart-home tool calling."""
+"""Groq LLM chatbot with dynamic free-model discovery, automatic failover, smart-home control, and live general tools."""
 
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import hashlib
 import json
 import re
 import time
+import unicodedata
 from typing import Any
 
 import httpx
@@ -14,6 +16,11 @@ import httpx
 import cierra_bridge
 import database
 import music_service
+
+try:
+    from zoneinfo import ZoneInfo
+except Exception:
+    ZoneInfo = None  # type: ignore[assignment]
 
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models"
@@ -115,21 +122,69 @@ FALLBACK_MODELS: list[dict[str, Any]] = [
 _MODELS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _MODELS_CACHE_TTL = 300.0  # 5 minutes
 
+_WMO_WEATHER_RO: dict[int, str] = {
+    0: "cer senin",
+    1: "predominant senin",
+    2: "parțial noros",
+    3: "înnorat",
+    45: "ceață",
+    48: "ceață cu chiciură",
+    51: "burniță slabă",
+    53: "burniță moderată",
+    55: "burniță densă",
+    56: "burniță înghețată",
+    57: "burniță înghețată densă",
+    61: "ploaie slabă",
+    63: "ploaie moderată",
+    65: "ploaie abundentă",
+    66: "ploaie înghețată",
+    67: "ploaie înghețată puternică",
+    71: "ninsoare slabă",
+    73: "ninsoare moderată",
+    75: "ninsoare abundentă",
+    77: "fulgi de zăpadă",
+    80: "averse slabe de ploaie",
+    81: "averse moderate de ploaie",
+    82: "averse puternice de ploaie",
+    85: "averse slabe de ninsoare",
+    86: "averse puternice de ninsoare",
+    95: "furtună cu tunete și fulgere",
+    96: "furtună cu grindină slabă",
+    99: "furtună cu grindină puternică",
+}
+
+_RO_WEEKDAYS = ("luni", "marți", "miercuri", "joi", "vineri", "sâmbătă", "duminică")
+_RO_MONTHS = (
+    "",
+    "ianuarie",
+    "februarie",
+    "martie",
+    "aprilie",
+    "mai",
+    "iunie",
+    "iulie",
+    "august",
+    "septembrie",
+    "octombrie",
+    "noiembrie",
+    "decembrie",
+)
+
 TOOLS = [
     {
         "type": "function",
         "function": {
             "name": "control_device",
             "description": (
-                "Controlează un dispozitiv anexă din casa utilizatorului (ex: lampă, priză, releu XIAO ESP32-C6) "
-                "prin boxa Cierra (S3 -> UART -> C6 -> ESP-NOW)."
+                "Aprinde sau stinge un dispozitiv anexă din casă (lampă, priză, releu XIAO ESP32-C6) "
+                "sau toate dispozitivele odată (folosește 'all' pentru toate)."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "device_name_or_slug": {
                         "type": "string",
-                        "description": "Numele sau slug-ul dispozitivului înregistrat (ex: 'lampa', 'Lampa Birou').",
+                        "description": "Numele sau slug-ul dispozitivului (ex: 'lampa', 'Lampa Birou') ori 'all' pentru toate.",
                     },
                     "state": {
                         "type": "integer",
@@ -144,14 +199,28 @@ TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "list_devices_status",
+            "description": (
+                "Returnează lista completă a dispozitivelor smart-home asociate cu starea lor (aprins/stins), "
+                "plus starea boxei (volum, dacă redă muzică și titlul piesei curente)."
+            ),
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "play_youtube_music",
-            "description": "Caută o melodie sau un artist pe YouTube Music și pornește redarea direct pe boxa Cierra.",
+            "description": (
+                "Caută o melodie, un artist sau un gen muzical pe YouTube Music și o pregătește să pornească "
+                "pe boxa Cierra imediat după ce termini de vorbit răspunsul vocal."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "Numele melodiei, artistului sau genului muzical de căutat.",
+                        "description": "Numele melodiei, artistului sau genului muzical (ex: 'Carla's Dreams Sub pielea mea', 'lofi hip hop').",
                     }
                 },
                 "required": ["query"],
@@ -162,14 +231,17 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "control_playback",
-            "description": "Controlează redarea audio sau volumul boxei Cierra.",
+            "description": (
+                "Controlează complet redarea audio și volumul boxei Cierra: pauză, reluare, oprire muzică, "
+                "setare volum exact (0-100), volum mai tare, volum mai încet, mut sau revenire din mut."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["pause", "resume", "stop", "volume"],
-                        "description": "Acțiunea de control audio.",
+                        "enum": ["pause", "resume", "stop", "volume", "volume_up", "volume_down", "mute", "unmute"],
+                        "description": "Acțiunea de control audio/volum.",
                     },
                     "volume": {
                         "type": "integer",
@@ -186,7 +258,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "play_speaker_sound",
-            "description": "Redă un sunet intern pe boxa Cierra (test_audio, notify sau alert).",
+            "description": "Redă un ton/sunet intern pe boxa Cierra (test_audio, notify sau alert).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -196,6 +268,53 @@ TOOLS = [
                     }
                 },
                 "required": ["sound"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": (
+                "Obține vremea actuală în timp real și prognoza pe azi și mâine pentru un oraș "
+                "(temperatură, senzație termică, umiditate, vânt, șanse de ploaie)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "city": {
+                        "type": "string",
+                        "description": "Numele orașului (ex: 'București', 'Cluj-Napoca', 'Timișoara', 'Iași'). Implicit 'București'.",
+                    }
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_current_datetime",
+            "description": "Returnează ora exactă, data curentă și ziua săptămânii (fusul orar al României).",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_info",
+            "description": (
+                "Caută informații enciclopedice sau factuale rapide (Wikipedia / DuckDuckGo) când utilizatorul "
+                "pune o întrebare despre o persoană, un loc, un eveniment, știință sau un termen specific."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Subiectul sau termenul de căutat.",
+                    }
+                },
+                "required": ["query"],
             },
         },
     },
@@ -218,9 +337,13 @@ def sanitize_api_key(raw: str | None) -> str:
     key = raw.strip().strip('"').strip("'").strip()
     if key.lower().startswith("bearer "):
         key = key[7:].strip().strip('"').strip("'").strip()
-    # Remove any accidental embedded CR/LF or invisible whitespace
     key = re.sub(r"\s+", "", key)
     return key
+
+
+def _strip_diacritics(text: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", text or "")
+    return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
 
 
 def _groq_headers(api_key: str) -> dict[str, str]:
@@ -312,7 +435,6 @@ def _strip_thinking(text: str) -> str:
     if not text:
         return ""
     cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.IGNORECASE | re.DOTALL)
-    # Handle truncated unclosed <think>
     cleaned = re.sub(r"<think>.*$", "", cleaned, flags=re.IGNORECASE | re.DOTALL)
     return cleaned.strip()
 
@@ -377,7 +499,6 @@ async def fetch_available_models(api_key: str, *, force_refresh: bool = False) -
         raw_items = []
 
     chat_items = [item for item in raw_items if isinstance(item, dict) and _is_chat_model(item)]
-    # Newest models first by `created` timestamp so newly released free Groq models always appear at top
     chat_items.sort(key=lambda m: (int(m.get("created") or 0), str(m.get("id") or "")), reverse=True)
 
     formatted: list[dict[str, Any]] = []
@@ -397,14 +518,220 @@ async def fetch_available_models(api_key: str, *, force_refresh: bool = False) -
     return result
 
 
+# --- LIVE GENERAL TOOLS (WEATHER, DATETIME, INFO SEARCH) ---
+def _now_bucharest() -> dt.datetime:
+    if ZoneInfo is not None:
+        try:
+            return dt.datetime.now(ZoneInfo("Europe/Bucharest"))
+        except Exception:
+            pass
+    # Fallback fără pachetul tzdata pe Windows: folosește fusul local sau UTC+2
+    try:
+        return dt.datetime.now().astimezone()
+    except Exception:
+        return dt.datetime.now(dt.timezone(dt.timedelta(hours=2)))
+
+
+def _get_current_datetime_info() -> dict[str, Any]:
+    now = _now_bucharest()
+    weekday = _RO_WEEKDAYS[now.weekday()]
+    month = _RO_MONTHS[now.month]
+    return {
+        "ok": True,
+        "time": now.strftime("%H:%M"),
+        "date": f"{weekday}, {now.day} {month} {now.year}",
+        "iso": now.isoformat(timespec="minutes"),
+        "timezone": str(now.tzinfo or "Europe/Bucharest"),
+    }
+
+
+async def _fetch_weather(city: str) -> dict[str, Any]:
+    clean_city = (city or "").strip() or "București"
+    headers = {"User-Agent": GROQ_USER_AGENT, "Accept": "application/json"}
+    try:
+        async with httpx.AsyncClient(timeout=10.0, headers=headers) as client:
+            geo_resp = await client.get(
+                "https://geocoding-api.open-meteo.com/v1/search",
+                params={"name": clean_city, "count": 1, "language": "ro", "format": "json"},
+            )
+            results = (geo_resp.json().get("results") or []) if geo_resp.status_code == 200 else []
+            if not results:
+                ascii_city = _strip_diacritics(clean_city)
+                if ascii_city.lower() != clean_city.lower():
+                    geo_resp = await client.get(
+                        "https://geocoding-api.open-meteo.com/v1/search",
+                        params={"name": ascii_city, "count": 1, "language": "ro", "format": "json"},
+                    )
+                    results = (geo_resp.json().get("results") or []) if geo_resp.status_code == 200 else []
+
+            if not results:
+                return {"ok": False, "error": f"Nu am găsit localitatea '{clean_city}'."}
+
+            loc = results[0]
+            lat = loc["latitude"]
+            lon = loc["longitude"]
+            loc_name = loc.get("name") or clean_city
+            country = loc.get("country") or ""
+
+            fc_resp = await client.get(
+                "https://api.open-meteo.com/v1/forecast",
+                params={
+                    "latitude": lat,
+                    "longitude": lon,
+                    "current": "temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m",
+                    "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max",
+                    "forecast_days": 2,
+                    "timezone": "auto",
+                },
+            )
+            if fc_resp.status_code >= 400:
+                return {"ok": False, "error": "Serviciul meteo nu a răspuns momentan."}
+
+            data = fc_resp.json()
+            cur = data.get("current") or {}
+            daily = data.get("daily") or {}
+            cur_code = int(cur.get("weather_code", 0) or 0)
+
+            today_max = (daily.get("temperature_2m_max") or [None])[0]
+            today_min = (daily.get("temperature_2m_min") or [None])[0]
+            today_rain = (daily.get("precipitation_probability_max") or [None])[0]
+
+            tomorrow = None
+            max_list = daily.get("temperature_2m_max") or []
+            if len(max_list) > 1:
+                tom_code = int((daily.get("weather_code") or [0, 0])[1] or 0)
+                tomorrow = {
+                    "condition": _WMO_WEATHER_RO.get(tom_code, "variabil"),
+                    "min_c": round((daily.get("temperature_2m_min") or [None, None])[1]),
+                    "max_c": round(max_list[1]),
+                    "rain_chance_pct": (daily.get("precipitation_probability_max") or [None, None])[1],
+                }
+
+            return {
+                "ok": True,
+                "location": f"{loc_name}, {country}".strip(", "),
+                "temperature_c": round(float(cur.get("temperature_2m", 0)), 1),
+                "feels_like_c": round(float(cur.get("apparent_temperature", 0)), 1),
+                "humidity_pct": int(cur.get("relative_humidity_2m", 0) or 0),
+                "wind_kmh": round(float(cur.get("wind_speed_10m", 0)), 1),
+                "condition": _WMO_WEATHER_RO.get(cur_code, "variabil"),
+                "today_min_c": round(today_min) if today_min is not None else None,
+                "today_max_c": round(today_max) if today_max is not None else None,
+                "today_rain_chance_pct": today_rain,
+                "tomorrow": tomorrow,
+            }
+    except Exception as exc:
+        return {"ok": False, "error": f"Nu am putut obține datele meteo: {exc}"}
+
+
+async def _search_general_info(query: str) -> dict[str, Any]:
+    clean_q = (query or "").strip()
+    if not clean_q:
+        return {"ok": False, "error": "Interogare goală."}
+
+    headers = {"User-Agent": GROQ_USER_AGENT, "Accept": "application/json"}
+    try:
+        async with httpx.AsyncClient(timeout=8.0, headers=headers) as client:
+            # 1. Căutare rapidă pe Wikipedia (RO, apoi fallback EN)
+            for lang in ("ro", "en"):
+                search_resp = await client.get(
+                    f"https://{lang}.wikipedia.org/w/api.php",
+                    params={
+                        "action": "query",
+                        "list": "search",
+                        "srsearch": clean_q,
+                        "srlimit": 1,
+                        "format": "json",
+                        "utf8": 1,
+                    },
+                )
+                if search_resp.status_code != 200:
+                    continue
+                hits = (search_resp.json().get("query") or {}).get("search") or []
+                if not hits:
+                    continue
+                title = hits[0].get("title") or ""
+                if not title:
+                    continue
+                ext_resp = await client.get(
+                    f"https://{lang}.wikipedia.org/w/api.php",
+                    params={
+                        "action": "query",
+                        "prop": "extracts",
+                        "exintro": 1,
+                        "explaintext": 1,
+                        "exchars": 700,
+                        "titles": title,
+                        "format": "json",
+                        "utf8": 1,
+                    },
+                )
+                if ext_resp.status_code == 200:
+                    pages = (ext_resp.json().get("query") or {}).get("pages") or {}
+                    for page in pages.values():
+                        extract = str(page.get("extract") or "").strip()
+                        if extract:
+                            return {
+                                "ok": True,
+                                "source": f"Wikipedia ({lang.upper()})",
+                                "title": title,
+                                "summary": extract[:650],
+                            }
+
+            # 2. Fallback: DuckDuckGo Instant Answer API
+            ddg_resp = await client.get(
+                "https://api.duckduckgo.com/",
+                params={"q": clean_q, "format": "json", "no_html": 1, "skip_disambig": 1},
+            )
+            if ddg_resp.status_code == 200:
+                ddg = ddg_resp.json()
+                abstract = str(ddg.get("AbstractText") or ddg.get("Answer") or "").strip()
+                if abstract:
+                    return {
+                        "ok": True,
+                        "source": ddg.get("AbstractSource") or "DuckDuckGo",
+                        "title": ddg.get("Heading") or clean_q,
+                        "summary": abstract[:650],
+                    }
+    except Exception as exc:
+        return {"ok": False, "error": f"Căutarea nu a putut fi efectuată: {exc}"}
+
+    return {"ok": False, "error": f"Nu am găsit un rezumat direct pentru '{clean_q}'."}
+
+
+def _match_user_device(user_id: int | str, target_q: str) -> dict[str, Any] | None:
+    device = database.find_device_by_slug_or_name(user_id, target_q)
+    if device:
+        return device
+    clean_q = _strip_diacritics(target_q).strip().lower()
+    all_devs = database.list_devices(user_id)
+    for d in all_devs:
+        d_name = _strip_diacritics(str(d.get("name") or "")).lower()
+        d_slug = _strip_diacritics(str(d.get("slug") or "")).lower()
+        if clean_q and (clean_q == d_slug or clean_q == d_name or clean_q in d_name or d_name in clean_q):
+            return d
+    if len(all_devs) == 1:
+        return all_devs[0]
+    return None
+
+
 def _build_system_prompt(speaker: dict[str, Any] | None, devices: list[dict[str, Any]]) -> str:
+    m_status = cierra_bridge.audio_manager.get_status()
     if speaker:
+        online_txt = "ONLINE" if cierra_bridge.speaker_is_reachable(speaker) else "OFFLINE"
         sp_desc = (
-            f"Boxa Cierra conectată: '{speaker['name']}' (UUID={speaker['uuid']}, "
-            f"IP={speaker['ip'] or 'Cloud WS'}, volum={speaker['volume']}%)."
+            f"Boxa Cierra: '{speaker['name']}' (stare={online_txt}, volum={speaker['volume']}%)."
         )
     else:
         sp_desc = "Utilizatorul nu a conectat încă o boxă Cierra."
+
+    track = m_status.get("track")
+    if m_status.get("playing") and track:
+        music_desc = f"Muzică în redare acum: '{track.get('title', '')}' - {track.get('artist', '')}."
+    elif m_status.get("paused") and track:
+        music_desc = f"Muzică pe pauză: '{track.get('title', '')}' - {track.get('artist', '')}."
+    else:
+        music_desc = "Nu rulează nicio melodie momentan."
 
     if devices:
         dev_lines = "\n".join(
@@ -415,38 +742,72 @@ def _build_system_prompt(speaker: dict[str, Any] | None, devices: list[dict[str,
         dev_lines = "(Niciun dispozitiv anexă înregistrat încă.)"
 
     return (
-        "Ești Cierra, asistenta vocală inteligentă a unei boxe smart home.\n"
-        "Răspunde întotdeauna în limba română, natural, clar și concis (1-2 propoziții scurte, potrivite pentru citire TTS).\n"
-        "Nu folosi markdown, liste cu buline sau emoji în răspunsul final, fiindcă răspunsul este citit cu voce tare pe boxă.\n\n"
+        "Ești Cierra, asistenta vocală inteligentă a unei boxe smart home, prietenoasă și capabilă atât să controleze "
+        "casa inteligentă și audio-ul, cât și să răspundă la orice întrebare de cultură generală, vreme, oră sau informații.\n"
+        "Răspunde întotdeauna în limba română, natural, clar și concis (1-3 propoziții scurte, potrivite pentru citire TTS).\n"
+        "Nu folosi markdown, simboluri speciale, liste cu buline sau emoji în răspunsul final, fiindcă răspunsul este citit cu voce tare pe boxă.\n\n"
         f"{sp_desc}\n"
-        "Dispozitive anexe înregistrate în cont (recunoscute de boxă prin ESP-NOW):\n"
+        f"{music_desc}\n"
+        "Dispozitive anexe înregistrate în cont (controlate de boxă prin ESP-NOW):\n"
         f"{dev_lines}\n\n"
         "Reguli:\n"
-        "- Apelează funcțiile disponibile (tools) DOAR când utilizatorul cere explicit o acțiune (aprinde/stinge dispozitive, redare muzică, volum/pauză/stop, sunet de test).\n"
-        "- Pentru întrebări generale sau conversație normală, răspunde direct în text fără să apelezi nicio funcție.\n"
-        "- Dacă utilizatorul spune generic 'lumina' și există o singură lampă, folosește acea lampă."
+        "- Pentru muzică ('pune o piesă de la X', 'redă melodia Y'), apelează play_youtube_music(query) și confirmă scurt "
+        "(ex: 'Sigur, pun acum piesa X de la Y.'); muzica va porni automat imediat ce termini de vorbit.\n"
+        "- Pentru volum/sunet ('dă mai tare', 'mai încet', 'volum 50', 'pune pe mut', 'pauză', 'oprește muzica', 'continuă'), "
+        "apelează control_playback.\n"
+        "- Pentru dispozitive ('aprinde lampa', 'stinge lumina', 'stinge toate dispozitivele'), apelează control_device "
+        "(folosește 'all' pentru toate). Dacă utilizatorul spune generic 'lumina' și există o singură lampă, folosește acea lampă.\n"
+        "- Pentru întrebări despre vreme, apelează OBLIGATORIU get_weather (nu inventa temperaturi!).\n"
+        "- Pentru întrebări despre oră sau data de azi, apelează OBLIGATORIU get_current_datetime.\n"
+        "- Pentru întrebări generale (știință, istorie, matematică, sfaturi, glume, explicații), răspunde direct cu încredere "
+        "sau folosește search_info dacă ai nevoie de un detaliu factual exact."
     )
 
 
 async def _execute_tool(
-    user_id: int,
+    user_id: int | str,
     speaker: dict[str, Any] | None,
     name: str,
     arguments: dict[str, Any],
+    context: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Run one tool call and return (tool_result_for_llm, ui_action_badge)."""
     if name == "control_device":
         target_q = str(arguments.get("device_name_or_slug", "")).strip()
         state = 1 if int(arguments.get("state", 0)) else 0
-        device = database.find_device_by_slug_or_name(user_id, target_q)
-        if not device:
-            all_devs = database.list_devices(user_id)
-            if len(all_devs) == 1:
-                device = all_devs[0]
+        norm_q = _strip_diacritics(target_q).lower()
 
+        if norm_q in ("all", "toate", "toate dispozitivele", "toate luminile", "tot"):
+            all_devs = database.list_devices(user_id)
+            for d in all_devs:
+                database.update_device(user_id, d["id"], state=state)
+            cmd_res = cierra_bridge.send_speaker_command(
+                speaker,
+                {"action": "relay", "device": "all", "state": state, "silent": True},
+                wait_ack=True,
+            )
+            ok_send = bool(cmd_res.get("sent"))
+            res = {
+                "ok": True,
+                "device": "toate dispozitivele",
+                "count": len(all_devs),
+                "state": state,
+                "delivered_to_speaker": ok_send,
+            }
+            badge = {
+                "type": "device",
+                "label": f"Toate -> {'ON' if state else 'OFF'}",
+                "ok": ok_send,
+            }
+            return res, badge
+
+        device = _match_user_device(user_id, target_q)
         if not device:
-            err = {"ok": False, "error": f"Nu există dispozitivul '{target_q}' în cont."}
-            return err, {"type": "device", "label": f"Negasit: {target_q}", "ok": False}
+            err = {
+                "ok": False,
+                "error": f"Nu există dispozitivul '{target_q}' în cont. Asociază-l mai întâi în tab-ul Dispozitive.",
+            }
+            return err, {"type": "device", "label": f"Negăsit: {target_q}", "ok": False}
 
         database.update_device(user_id, device["id"], state=state)
         cmd_res = cierra_bridge.send_speaker_command(
@@ -469,19 +830,61 @@ async def _execute_tool(
         }
         return res, badge
 
+    if name == "list_devices_status":
+        all_devs = database.list_devices(user_id)
+        m_status = cierra_bridge.audio_manager.get_status()
+        res = {
+            "ok": True,
+            "speaker": {
+                "online": cierra_bridge.speaker_is_reachable(speaker),
+                "name": speaker["name"] if speaker else None,
+                "volume": speaker["volume"] if speaker else None,
+            },
+            "music": m_status,
+            "devices": [
+                {
+                    "name": d["name"],
+                    "slug": d["slug"],
+                    "type": d["device_type"],
+                    "state": "APRINS" if d["state"] else "STINS",
+                }
+                for d in all_devs
+            ],
+        }
+        badge = {"type": "status", "label": f"{len(all_devs)} dispozitive verificate", "ok": True}
+        return res, badge
+
     if name == "play_youtube_music":
         query = str(arguments.get("query", "")).strip()
         if not cierra_bridge.speaker_is_reachable(speaker):
             err = {"ok": False, "error": "Boxa Cierra nu este conectată (nici prin Cloud WebSocket, nici prin IP local)."}
             return err, {"type": "music", "label": "Boxă offline", "ok": False}
 
-        songs = await asyncio.to_thread(music_service.search_youtube_music, query, 3)
+        try:
+            songs = await asyncio.to_thread(music_service.search_youtube_music, query, 5)
+        except Exception as exc:
+            err = {"ok": False, "error": f"Căutarea YouTube Music a eșuat: {exc}"}
+            return err, {"type": "music", "label": "Eroare căutare", "ok": False}
+
         if not songs:
             err = {"ok": False, "error": f"Nu am găsit rezultate pe YouTube Music pentru '{query}'."}
-            return err, {"type": "music", "label": f"Negasit: {query}", "ok": False}
+            return err, {"type": "music", "label": f"Negăsit: {query}", "ok": False}
 
+        resolved = None
         top = songs[0]
-        resolved = await asyncio.to_thread(music_service.resolve_audio_stream_url, top["video_id"])
+        last_exc: Exception | None = None
+        for cand in songs[:2]:
+            try:
+                resolved = await asyncio.to_thread(music_service.resolve_audio_stream_url, cand["video_id"])
+                top = cand
+                break
+            except Exception as exc:
+                last_exc = exc
+
+        if not resolved:
+            err = {"ok": False, "error": f"Nu am putut porni piesa pentru '{query}': {last_exc}"}
+            return err, {"type": "music", "label": "Eroare redare", "ok": False}
+
         track_meta = {
             "video_id": top["video_id"],
             "title": top["title"],
@@ -489,13 +892,20 @@ async def _execute_tool(
             "duration": top["duration"],
             "thumbnail": top["thumbnail"] or resolved["thumbnail"],
         }
-        cierra_bridge.audio_manager.play_url(
-            speaker,
-            resolved["stream_url"],
-            track_meta,
-            http_headers=resolved.get("http_headers"),
-        )
-        res = {"ok": True, "playing": f"{top['title']} - {top['artist']}"}
+        # NU pornim muzica imediat — o programăm să pornească curat DUPĂ ce TTS-ul termină de vorbit!
+        context["deferred_music"] = {
+            "speaker": dict(speaker) if speaker else None,
+            "stream_url": resolved["stream_url"],
+            "track": track_meta,
+            "http_headers": resolved.get("http_headers"),
+        }
+        res = {
+            "ok": True,
+            "queued_after_tts": True,
+            "playing": f"{top['title']} - {top['artist']}",
+            "title": top["title"],
+            "artist": top["artist"],
+        }
         badge = {"type": "music", "label": f"Redă: {top['title']}", "ok": True}
         return res, badge
 
@@ -508,20 +918,63 @@ async def _execute_tool(
             cierra_bridge.audio_manager.resume()
             return {"ok": True, "action": "resume"}, {"type": "playback", "label": "Muzică reluată", "ok": True}
         if action == "stop":
+            context["deferred_music"] = None
             cierra_bridge.audio_manager.stop()
             return {"ok": True, "action": "stop"}, {"type": "playback", "label": "Muzică oprită", "ok": True}
+
+        cur_vol = int((speaker or {}).get("volume", 70))
         if action == "volume":
-            vol = max(0, min(100, int(arguments.get("volume", 70))))
-            if speaker:
-                database.update_speaker_runtime(speaker["id"], volume=vol)
-                cierra_bridge.send_speaker_command(speaker, {"action": "volume", "val": vol}, wait_ack=False)
-            cierra_bridge.audio_manager.set_gain(vol)
-            return {"ok": True, "volume": vol}, {"type": "volume", "label": f"Volum {vol}%", "ok": True}
+            vol = max(0, min(100, int(arguments.get("volume", cur_vol))))
+        elif action == "volume_up":
+            vol = min(100, cur_vol + 15)
+        elif action == "volume_down":
+            vol = max(0, cur_vol - 15)
+        elif action == "mute":
+            vol = 0
+        elif action == "unmute":
+            vol = 65 if cur_vol == 0 else cur_vol
+        else:
+            return {"ok": False, "error": f"Acțiune necunoscută: {action}"}, {"type": "playback", "label": action, "ok": False}
+
+        if speaker:
+            speaker["volume"] = vol
+            database.update_speaker_runtime(speaker["id"], volume=vol)
+            cierra_bridge.send_speaker_command(speaker, {"action": "volume", "val": vol}, wait_ack=False)
+        cierra_bridge.audio_manager.set_gain(vol)
+        label = "Boxă pe mut" if vol == 0 else f"Volum {vol}%"
+        return {"ok": True, "action": action, "volume": vol}, {"type": "volume", "label": label, "ok": True}
 
     if name == "play_speaker_sound":
         sound = str(arguments.get("sound", "notify"))
         cmd_res = cierra_bridge.send_speaker_command(speaker, {"action": sound}, wait_ack=False)
         return {"ok": True, "sound": sound}, {"type": "sound", "label": f"Sunet: {sound}", "ok": bool(cmd_res.get("sent"))}
+
+    if name == "get_weather":
+        city = str(arguments.get("city") or "").strip() or "București"
+        w = await _fetch_weather(city)
+        if w.get("ok"):
+            badge = {
+                "type": "weather",
+                "label": f"Vremea {w['location'].split(',')[0]}: {w['temperature_c']}°C",
+                "ok": True,
+            }
+        else:
+            badge = {"type": "weather", "label": f"Vremea: {city}", "ok": False}
+        return w, badge
+
+    if name == "get_current_datetime":
+        info = _get_current_datetime_info()
+        return info, {"type": "time", "label": f"Ora {info['time']}", "ok": True}
+
+    if name == "search_info":
+        query = str(arguments.get("query") or "").strip()
+        info = await _search_general_info(query)
+        badge = {
+            "type": "search",
+            "label": f"Info: {info.get('title') or query}"[:36],
+            "ok": bool(info.get("ok")),
+        }
+        return info, badge
 
     return {"ok": False, "error": f"Tool necunoscut: {name}"}, {"type": "error", "label": name, "ok": False}
 
@@ -537,7 +990,7 @@ async def _post_completion(
     payload: dict[str, Any] = {
         "model": model,
         "messages": messages,
-        "temperature": 0.3,
+        "temperature": 0.35,
         "max_completion_tokens": 1024,
     }
     # For Qwen3/Qwen3.8 reasoning models, disable slow thinking tokens so smart-speaker voice replies stay instant
@@ -548,11 +1001,9 @@ async def _post_completion(
         payload["tool_choice"] = "auto"
 
     resp = await client.post(GROQ_CHAT_URL, headers=headers, json=payload)
-    # Fallback if a specific model rejects reasoning_effort
     if resp.status_code == 400 and "reasoning_effort" in payload and "reasoning" in (resp.text or "").lower():
         payload.pop("reasoning_effort", None)
         resp = await client.post(GROQ_CHAT_URL, headers=headers, json=payload)
-    # Fallback for older OpenAI-compatible models that reject max_completion_tokens
     if resp.status_code == 400 and "max_completion_tokens" in (resp.text or "").lower():
         payload.pop("max_completion_tokens", None)
         payload["max_tokens"] = 512
@@ -561,11 +1012,12 @@ async def _post_completion(
 
 
 async def run_groq_chat(
-    user_id: int,
+    user_id: int | str,
     user_message: str,
     settings: dict[str, Any],
     speaker: dict[str, Any] | None,
-) -> tuple[str, list[dict[str, Any]], str]:
+) -> tuple[str, list[dict[str, Any]], str, dict[str, Any] | None]:
+    """Run Groq chat with tool calling; returns (reply_text, ui_actions, active_model, deferred_music)."""
     api_key = sanitize_api_key(settings.get("groq_api_key", ""))
     if not api_key:
         raise GroqApiError(
@@ -586,6 +1038,7 @@ async def run_groq_chat(
 
     headers = _groq_headers(api_key)
     ui_actions: list[dict[str, Any]] = []
+    tool_context: dict[str, Any] = {"deferred_music": None}
     tried_models: set[str] = {active_model}
     fallback_queue: list[str] | None = None
     model_auto_switched = False
@@ -596,7 +1049,6 @@ async def run_groq_chat(
         if fallback_queue is None:
             info = await fetch_available_models(api_key, force_refresh=True)
             live_ids = [m["id"] for m in info.get("models", []) if m.get("id")]
-            # Put preferred tool-capable live models first, then remaining newest live models
             ordered = [m for m in _PREFERRED_TOOL_MODELS if m in live_ids]
             ordered.extend(m for m in live_ids if m not in ordered)
             fallback_queue = ordered
@@ -607,7 +1059,7 @@ async def run_groq_chat(
         return None
 
     async with httpx.AsyncClient(timeout=30.0) as client:
-        for _round in range(3):
+        for _round in range(4):
             resp: httpx.Response | None = None
             last_err_status = 502
             last_err_msg = "Eroare de comunicare cu Groq API."
@@ -631,19 +1083,15 @@ async def run_groq_chat(
                 last_err_status = resp.status_code
                 last_err_msg = f"Eroare Groq ({resp.status_code}): {msg}"
 
-                # 1. Authentication error -> fail immediately with clear 401
                 if resp.status_code == 401 or "invalid_api_key" in low_msg:
                     raise GroqApiError(
                         401,
                         "Cheia Groq API este invalidă sau expirată. Verifică cheia (gsk_...) în tab-ul Boxă -> Setări AI.",
                     )
 
-                # 2. Cloudflare block -> clear diagnostic
                 if code == "cloudflare_block":
                     raise GroqApiError(502, msg)
 
-                # 3. Tool-calling quirk on Groq (very common 400 tool_use_failed):
-                #    try a more reliable tool model once, then retry without tools so chat never fails
                 if resp.status_code == 400 and use_tools and (
                     "tool_use_failed" in low_msg
                     or "failed to call a function" in low_msg
@@ -658,7 +1106,6 @@ async def run_groq_chat(
                     use_tools = False
                     continue
 
-                # 4. Decommissioned / missing / unsupported model -> switch to latest live active model
                 if resp.status_code in (400, 404) and any(
                     k in low_msg
                     for k in ("decommissioned", "model_not_found", "does not exist", "not found", "deprecated", "access")
@@ -670,7 +1117,6 @@ async def run_groq_chat(
                         use_tools = True
                         continue
 
-                # 5. Rate limit (429) or transient Groq 5xx -> retry / switch to another free model
                 if resp.status_code == 429 or resp.status_code >= 500:
                     nxt = await _next_fallback_model()
                     if nxt:
@@ -681,7 +1127,6 @@ async def run_groq_chat(
                         await asyncio.sleep(0.8 * (attempt + 1))
                         continue
 
-                # Unrecoverable 4xx error
                 out_status = resp.status_code if resp.status_code in (400, 401, 403, 404, 429) else 502
                 raise GroqApiError(out_status, last_err_msg)
 
@@ -700,7 +1145,7 @@ async def run_groq_chat(
             if not tool_calls:
                 raw_reply = _strip_thinking(choice.get("content") or "")
                 reply = raw_reply or "Am executat comanda."
-                return reply, ui_actions, active_model
+                return reply, ui_actions, active_model, tool_context.get("deferred_music")
 
             messages.append(
                 {
@@ -717,7 +1162,7 @@ async def run_groq_chat(
                     fn_args = json.loads(fn.get("arguments") or "{}")
                 except json.JSONDecodeError:
                     fn_args = {}
-                tool_res, badge = await _execute_tool(user_id, speaker, fn_name, fn_args)
+                tool_res, badge = await _execute_tool(user_id, speaker, fn_name, fn_args, tool_context)
                 ui_actions.append(badge)
                 messages.append(
                     {
@@ -728,4 +1173,4 @@ async def run_groq_chat(
                     }
                 )
 
-    return "Am executat comenzile solicitate.", ui_actions, active_model
+    return "Am executat comenzile solicitate.", ui_actions, active_model, tool_context.get("deferred_music")

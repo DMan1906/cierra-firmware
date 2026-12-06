@@ -206,10 +206,19 @@ async def ws_speaker_tunnel(websocket: WebSocket, speaker_uuid: str, claim: str 
                 cierra_bridge.ws_hub.update_buffer_ms(clean_uuid, int(msg.get("ms", 0)))
             elif "ok" in msg:
                 cierra_bridge.ws_hub.notify_ack(clean_uuid, msg)
-            elif msg.get("event") == "state" and msg.get("device"):
-                database.update_device_state_by_speaker_uuid(
-                    clean_uuid, str(msg["device"]), int(msg.get("val", 0))
-                )
+            elif msg.get("event"):
+                ev_name = str(msg.get("event") or "")
+                dev_slug = str(msg.get("device") or "")
+                ev_val = int(msg.get("val", 0) or 0)
+                ev_mac = str(msg.get("mac") or "").strip().upper()
+                cierra_bridge.ws_hub.update_meta(clean_uuid, c6_online=True)
+
+                if ev_name in ("announce", "paired") or (ev_name == "state" and ev_mac):
+                    cierra_bridge.ws_hub.record_discovered_node(
+                        clean_uuid, ev_mac, dev_slug or "lampa", ev_val, ev_name
+                    )
+                if ev_name == "state" and dev_slug:
+                    database.update_device_state_by_speaker_uuid(clean_uuid, dev_slug, ev_val)
     except WebSocketDisconnect:
         pass
     finally:
@@ -399,27 +408,95 @@ def api_list_devices(user: dict[str, Any] = Depends(require_user)):
     return {"devices": database.list_devices(user["id"])}
 
 
+@app.post("/api/devices/discover")
+async def api_discover_devices(user: dict[str, Any] = Depends(require_user)):
+    speaker = database.get_primary_speaker(user["id"])
+    if not cierra_bridge.speaker_is_reachable(speaker):
+        raise HTTPException(
+            status_code=400,
+            detail="Conectează mai întâi boxa Cierra (online) ca să scanezi dispozitivele ESP-NOW din apropiere.",
+        )
+
+    await asyncio.to_thread(
+        cierra_bridge.send_speaker_command,
+        speaker,
+        {"action": "discover_devices"},
+        wait_ack=False,
+    )
+    # Oferă timp nodurilor XIAO ESP32-C6 din cameră să răspundă cu pachetul ESP-NOW 'announce'
+    await asyncio.sleep(1.6)
+
+    nodes = cierra_bridge.ws_hub.list_discovered_nodes(speaker["uuid"], max_age_sec=25.0)
+    existing = database.list_devices(user["id"])
+    by_mac = {str(d.get("mac_address") or "").strip().upper(): d for d in existing if d.get("mac_address")}
+    by_slug = {str(d.get("slug") or "").strip().lower(): d for d in existing if d.get("slug")}
+
+    enriched: list[dict[str, Any]] = []
+    for n in nodes:
+        mac = str(n.get("mac") or "").strip().upper()
+        slug = str(n.get("slug") or "lampa").strip()
+        matched = by_mac.get(mac) if mac else None
+        if not matched and not mac:
+            matched = by_slug.get(slug.lower())
+        enriched.append(
+            {
+                "mac": mac,
+                "slug": slug,
+                "state": int(n.get("state", 0) or 0),
+                "event": n.get("event") or "announce",
+                "already_paired": matched is not None,
+                "paired_device_id": matched["id"] if matched else None,
+                "paired_device_name": matched["name"] if matched else "",
+            }
+        )
+    return {"nodes": enriched, "speaker_online": True}
+
+
 @app.post("/api/devices")
 def api_create_device(body: CreateDeviceRequest, user: dict[str, Any] = Depends(require_user)):
+    clean_mac = body.mac_address.strip().upper()
     try:
         dev = database.create_device(
             user["id"],
             name=body.name,
             device_type=body.device_type,
             slug=body.slug,
-            mac_address=body.mac_address,
+            mac_address=clean_mac,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     speaker = database.get_primary_speaker(user["id"])
     synced = False
+    paired_over_air = False
     if cierra_bridge.speaker_is_reachable(speaker):
+        if clean_mac:
+            pair_cmd = cierra_bridge.send_speaker_command(
+                speaker,
+                {"action": "pair_device", "device": dev["slug"], "mac": clean_mac},
+                wait_ack=True,
+            )
+            paired_over_air = bool(pair_cmd.get("sent"))
         cmd = cierra_bridge.send_speaker_command(
             speaker, {"action": "register_device", "device": dev["slug"]}, wait_ack=True
         )
-        synced = bool(cmd.get("sent"))
-    return {"device": dev, "synced_to_speaker": synced}
+        synced = bool(cmd.get("sent")) or paired_over_air
+    return {"device": dev, "synced_to_speaker": synced, "paired_over_air": paired_over_air}
+
+
+@app.post("/api/devices/{device_id}/pair")
+def api_pair_device(device_id: str, user: dict[str, Any] = Depends(require_user)):
+    dev = database.get_device(user["id"], device_id)
+    if not dev:
+        raise HTTPException(status_code=404, detail="Dispozitivul nu a fost găsit.")
+    speaker = database.get_primary_speaker(user["id"])
+    if not cierra_bridge.speaker_is_reachable(speaker):
+        raise HTTPException(status_code=400, detail="Boxa Cierra este offline.")
+    payload: dict[str, Any] = {"action": "pair_device", "device": dev["slug"]}
+    if dev.get("mac_address"):
+        payload["mac"] = str(dev["mac_address"]).strip().upper()
+    cmd = cierra_bridge.send_speaker_command(speaker, payload, wait_ack=True)
+    return {"ok": True, "sent": bool(cmd.get("sent")), "device": dev}
 
 
 @app.patch("/api/devices/{device_id}")
@@ -535,7 +612,9 @@ async def api_chat_send(body: ChatSendRequest, user: dict[str, Any] = Depends(re
     speaker = database.get_primary_speaker(user["id"])
 
     try:
-        reply_text, actions, used_model = await groq_service.run_groq_chat(user["id"], body.message, settings, speaker)
+        reply_text, actions, used_model, deferred_music = await groq_service.run_groq_chat(
+            user["id"], body.message, settings, speaker
+        )
     except groq_service.GroqApiError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
     except ValueError as exc:
@@ -552,14 +631,30 @@ async def api_chat_send(body: ChatSendRequest, user: dict[str, Any] = Depends(re
                 reply_text, voice=settings.get("tts_voice", "ro-RO-AlinaNeural")
             )
             if pcm_bytes:
-                tts_sent_to_speaker = cierra_bridge.audio_manager.stream_tts_pcm(speaker, pcm_bytes)
+                tts_sent_to_speaker = cierra_bridge.audio_manager.stream_tts_pcm(
+                    speaker,
+                    pcm_bytes,
+                    on_complete_play=deferred_music,
+                )
         except Exception as exc:
             tts_error = str(exc)
+
+    # Dacă TTS este dezactivat sau a eșuat, pornim imediat muzica cerută ca să nu se piardă comanda
+    if deferred_music and not tts_sent_to_speaker:
+        cierra_bridge.audio_manager.play_url(
+            deferred_music["speaker"],
+            deferred_music["stream_url"],
+            deferred_music["track"],
+            http_headers=deferred_music.get("http_headers"),
+        )
 
     user_msg = database.add_chat_message(user["id"], "user", body.message)
     assistant_msg = database.add_chat_message(
         user["id"], "assistant", reply_text, actions=actions, tts_clip_id=tts_clip_id
     )
+    updated_speaker = database.get_primary_speaker(user["id"])
+    if updated_speaker:
+        updated_speaker["cloud_connected"] = cierra_bridge.ws_hub.is_connected(updated_speaker["uuid"])
     return {
         "user_message": user_msg,
         "assistant_message": assistant_msg,
@@ -568,6 +663,7 @@ async def api_chat_send(body: ChatSendRequest, user: dict[str, Any] = Depends(re
         "tts_sent_to_speaker": tts_sent_to_speaker,
         "tts_error": tts_error,
         "devices": database.list_devices(user["id"]),
+        "speaker": updated_speaker,
         "music_status": cierra_bridge.audio_manager.get_status(),
     }
 

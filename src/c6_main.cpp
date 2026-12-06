@@ -5,6 +5,7 @@
 #include <ArduinoJson.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
+#include <stdio.h>
 
 // --- PINOUT XIAO ESP32-C6 ---
 constexpr int PIN_RF_PWR  = 3;   // LOW = activează alimentarea switch-ului RF
@@ -27,9 +28,35 @@ typedef struct __attribute__((packed)) {
   int32_t value;
 } CierraPacket;
 
+struct RxItem {
+  CierraPacket pkt;
+  uint8_t mac[6];
+};
+
 // Registru local al dispozitivelor anexe sincronizate din WebApp -> S3 -> C6
 char registeredDevices[MAX_DEVICES][16] = {};
 size_t registeredCount = 0;
+
+void formatMac(const uint8_t mac[6], char out[18]) {
+  snprintf(out, 18, "%02X:%02X:%02X:%02X:%02X:%02X",
+           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
+bool parseMac(const char* str, uint8_t out[6]) {
+  if (!str || str[0] == '\0') return false;
+  unsigned int b[6] = {0};
+  int parsed = sscanf(str, "%2x:%2x:%2x:%2x:%2x:%2x",
+                      &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]);
+  if (parsed != 6) {
+    parsed = sscanf(str, "%2x-%2x-%2x-%2x-%2x-%2x",
+                    &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]);
+  }
+  if (parsed != 6) return false;
+  for (int i = 0; i < 6; i++) {
+    out[i] = (uint8_t)(b[i] & 0xFFU);
+  }
+  return true;
+}
 
 void rememberDevice(const char* name) {
   if (!name || name[0] == '\0') return;
@@ -45,11 +72,14 @@ void rememberDevice(const char* name) {
 }
 
 // --- TRIMITERE EVENIMENT JSON SPRE XIAO S3 ---
-void sendToS3(const char* event, const char* device, int value) {
+void sendToS3(const char* event, const char* device, int value, const char* macStr = nullptr) {
   JsonDocument doc;
   doc["event"] = event;
   doc["device"] = device;
   doc["val"] = value;
+  if (macStr && macStr[0] != '\0') {
+    doc["mac"] = macStr;
+  }
   serializeJson(doc, S3Serial);
   S3Serial.println();
 }
@@ -58,14 +88,17 @@ void sendToS3(const char* event, const char* device, int value) {
 void onEspNowRecv(const esp_now_recv_info_t* info, const uint8_t* data, int len) {
   if (len != (int)sizeof(CierraPacket) || !rxQueue) return;
 
-  CierraPacket pkt;
-  memcpy(&pkt, data, sizeof(pkt));
-  pkt.device[15] = '\0';
-  pkt.event[15] = '\0';
-  xQueueSend(rxQueue, &pkt, 0);
+  RxItem item = {};
+  memcpy(&item.pkt, data, sizeof(item.pkt));
+  item.pkt.device[15] = '\0';
+  item.pkt.event[15] = '\0';
+  if (info && info->src_addr) {
+    memcpy(item.mac, info->src_addr, 6);
+  }
+  xQueueSend(rxQueue, &item, 0);
 }
 
-// --- TRANSMISIE COMANDĂ ESP-NOW SPRE NODURI ---
+// --- TRANSMISIE COMANDĂ ESP-NOW BROADCAST SPRE NODURI ---
 void broadcastEspNow(const char* device, const char* event, int value) {
   CierraPacket pkt = {};
   strncpy(pkt.device, device, sizeof(pkt.device) - 1);
@@ -73,8 +106,42 @@ void broadcastEspNow(const char* device, const char* event, int value) {
   pkt.value = value;
 
   esp_err_t res = esp_now_send(broadcastMac, (uint8_t*)&pkt, sizeof(pkt));
-  Serial.printf("[ESP-NOW ->] Device=%s Event=%s Val=%d Status=%s\n",
+  Serial.printf("[ESP-NOW -> ALL] Device=%s Event=%s Val=%d Status=%s\n",
                 pkt.device, pkt.event, value, (res == ESP_OK) ? "OK" : "ERR");
+}
+
+// --- TRANSMISIE COMANDĂ ESP-NOW UNICAST (pentru pairing direct pe MAC) ---
+void sendEspNowUnicast(const uint8_t mac[6], const char* device, const char* event, int value) {
+  CierraPacket pkt = {};
+  strncpy(pkt.device, device, sizeof(pkt.device) - 1);
+  strncpy(pkt.event, (event && event[0] != '\0') ? event : "pair", sizeof(pkt.event) - 1);
+  pkt.value = value;
+
+  bool addedTempPeer = false;
+  if (!esp_now_is_peer_exist(mac)) {
+    esp_now_peer_info_t peer = {};
+    memcpy(peer.peer_addr, mac, 6);
+    peer.channel = ESPNOW_CHANNEL;
+    peer.encrypt = false;
+    if (esp_now_add_peer(&peer) == ESP_OK) {
+      addedTempPeer = true;
+    }
+  }
+
+  esp_err_t res = esp_now_send(mac, (uint8_t*)&pkt, sizeof(pkt));
+  delay(25);
+  // Retransmite o dată pentru fiabilitate sporită în banda 2.4 GHz
+  esp_now_send(mac, (uint8_t*)&pkt, sizeof(pkt));
+  delay(15);
+
+  if (addedTempPeer) {
+    esp_now_del_peer(mac);
+  }
+
+  char macBuf[18];
+  formatMac(mac, macBuf);
+  Serial.printf("[ESP-NOW -> %s] Device=%s Event=%s Val=%d Status=%s\n",
+                macBuf, pkt.device, pkt.event, value, (res == ESP_OK) ? "OK" : "ERR");
 }
 
 // --- CITIRE NON-BLOCANTĂ COMENZI DE LA XIAO S3 PRIN UART ---
@@ -97,6 +164,7 @@ void pollS3Uart() {
       const char* cmd    = doc["cmd"]    | "";
       const char* target = doc["target"] | "";
       const char* event  = doc["event"]  | "set";
+      const char* macStr = doc["mac"]    | "";
       int val            = doc["val"]    | 0;
 
       if (strcmp(cmd, "ping") == 0) {
@@ -108,6 +176,16 @@ void pollS3Uart() {
         rememberDevice(target);
         broadcastEspNow(target, "sync", 1);
         sendToS3("registered", target, 1);
+      } else if (strcmp(cmd, "discover") == 0) {
+        broadcastEspNow("all", "discover", 1);
+      } else if (strcmp(cmd, "pair") == 0) {
+        rememberDevice(target);
+        uint8_t targetMac[6] = {0};
+        if (parseMac(macStr, targetMac)) {
+          sendEspNowUnicast(targetMac, target, "pair", 1);
+        } else {
+          broadcastEspNow(target, "pair", 1);
+        }
       }
     } else if (linePos < sizeof(lineBuf) - 1) {
       lineBuf[linePos++] = c;
@@ -119,12 +197,14 @@ void pollS3Uart() {
 
 void drainEspNowQueue() {
   if (!rxQueue) return;
-  CierraPacket pkt;
-  while (xQueueReceive(rxQueue, &pkt, 0) == pdTRUE) {
-    Serial.printf("[ESP-NOW <-] Device=%s Event=%s Val=%ld\n",
-                  pkt.device, pkt.event, (long)pkt.value);
-    rememberDevice(pkt.device);
-    sendToS3(pkt.event, pkt.device, (int)pkt.value);
+  RxItem item;
+  while (xQueueReceive(rxQueue, &item, 0) == pdTRUE) {
+    char macBuf[18];
+    formatMac(item.mac, macBuf);
+    Serial.printf("[ESP-NOW <- %s] Device=%s Event=%s Val=%ld\n",
+                  macBuf, item.pkt.device, item.pkt.event, (long)item.pkt.value);
+    rememberDevice(item.pkt.device);
+    sendToS3(item.pkt.event, item.pkt.device, (int)item.pkt.value, macBuf);
   }
 }
 
@@ -143,8 +223,8 @@ void setup() {
   // 2. Pornire UART către XIAO S3 (115200 baud)
   S3Serial.begin(115200, SERIAL_8N1, PIN_UART_RX, PIN_UART_TX);
 
-  // 3. Coadă sigură pentru pachetele ESP-NOW primite
-  rxQueue = xQueueCreate(16, sizeof(CierraPacket));
+  // 3. Coadă sigură pentru pachetele ESP-NOW primite (cu tot cu MAC-ul nodului)
+  rxQueue = xQueueCreate(16, sizeof(RxItem));
 
   // 4. Inițializare Wi-Fi STA + ESP-NOW pe canalul 1
   WiFi.mode(WIFI_STA);

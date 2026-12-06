@@ -88,6 +88,7 @@ class SpeakerWsHub:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._conns: dict[str, SpeakerConnection] = {}
+        self._discovered_nodes: dict[str, dict[str, dict[str, Any]]] = {}
 
     def register(self, uuid_str: str, ws: WebSocket, loop: asyncio.AbstractEventLoop, ip: str = "") -> SpeakerConnection:
         key = uuid_str.strip().lower()
@@ -151,6 +152,43 @@ class SpeakerWsHub:
             return
         conn.last_ack = ack_payload
         conn.ack_event.set()
+
+    def record_discovered_node(
+        self,
+        speaker_uuid: str,
+        mac: str,
+        slug: str,
+        state: int = 0,
+        event: str = "announce",
+    ) -> None:
+        key = speaker_uuid.strip().lower()
+        clean_mac = (mac or "").strip().upper()
+        clean_slug = (slug or "lampa").strip() or "lampa"
+        node_key = clean_mac or f"slug:{clean_slug.lower()}"
+        with self._lock:
+            bucket = self._discovered_nodes.setdefault(key, {})
+            bucket[node_key] = {
+                "mac": clean_mac,
+                "slug": clean_slug,
+                "state": 1 if state else 0,
+                "event": event,
+                "last_seen": time.time(),
+            }
+
+    def list_discovered_nodes(self, speaker_uuid: str | None, max_age_sec: float = 25.0) -> list[dict[str, Any]]:
+        if not speaker_uuid:
+            return []
+        key = speaker_uuid.strip().lower()
+        now = time.time()
+        with self._lock:
+            bucket = self._discovered_nodes.get(key) or {}
+            fresh = [
+                dict(node)
+                for node in bucket.values()
+                if (now - float(node.get("last_seen") or 0)) <= max_age_sec
+            ]
+        fresh.sort(key=lambda n: float(n.get("last_seen") or 0), reverse=True)
+        return fresh
 
     def list_connected(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -334,6 +372,9 @@ class AudioStreamManager:
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
         self._tts_active = threading.Event()
+        self._tts_cancel = threading.Event()
+        self._deferred_gen: int = 0
+        self._pending_track: dict[str, Any] | None = None
         self._music_thread: threading.Thread | None = None
         self._ffmpeg_proc: subprocess.Popen | None = None
         self._active_speaker: dict[str, Any] | None = None
@@ -350,11 +391,14 @@ class AudioStreamManager:
         with self._lock:
             running = self._music_thread is not None and self._music_thread.is_alive()
             paused = self._pause_event.is_set()
+            queued = (not running) and (self._pending_track is not None)
+            active_track = self._track if running else (self._pending_track if queued else None)
             return {
                 "playing": running and not paused,
                 "paused": running and paused,
+                "queued": queued,
                 "tts_speaking": self._tts_active.is_set(),
-                "track": self._track if running else None,
+                "track": active_track,
                 "elapsed_sec": int(time.time() - self._started_at) if running and self._started_at else 0,
                 "error": self._last_error,
             }
@@ -381,10 +425,14 @@ class AudioStreamManager:
         self._stop_event.set()
         self._pause_event.clear()
         with self._lock:
+            self._deferred_gen += 1
+            self._pending_track = None
+            cancel_ev = self._tts_cancel
             proc = self._ffmpeg_proc
             self._ffmpeg_proc = None
             thread = self._music_thread
             sp = self._active_speaker
+        cancel_ev.set()
         # Oprește instant redarea pe boxă (golește buffer-ul PSRAM în <50 ms)
         self._send_audio_stop_now(sp)
         if proc is not None:
@@ -663,8 +711,14 @@ class AudioStreamManager:
                     self._track = None
                     self._started_at = 0.0
 
-    def stream_tts_pcm(self, speaker: dict[str, Any] | None, pcm_bytes: bytes) -> bool:
-        """Duck active music, stream TTS 24 kHz stereo PCM over Cloud WS or LAN UDP, then resume."""
+    def stream_tts_pcm(
+        self,
+        speaker: dict[str, Any] | None,
+        pcm_bytes: bytes,
+        *,
+        on_complete_play: dict[str, Any] | None = None,
+    ) -> bool:
+        """Duck active music, stream TTS 24 kHz PCM over Cloud WS or LAN UDP, then start/resume music after TTS ends."""
         if not speaker_is_reachable(speaker) or not pcm_bytes:
             return False
 
@@ -672,8 +726,25 @@ class AudioStreamManager:
         ip = (speaker.get("ip") or "").strip()
         audio_port = int(speaker.get("audio_port", 4444))
         clean_pcm = self._apply_fade_pcm(pcm_bytes, fade_ms=8)
+        tts_duration_s = (len(clean_pcm) // 4) / float(AUDIO_SAMPLE_RATE)
+
+        if on_complete_play is not None:
+            # Oprește eventuala melodie veche ca să nu se suprapună sau să reia înainte de piesa nouă
+            self.stop()
+
+        cancel_ev = threading.Event()
+        with self._lock:
+            self._active_speaker = dict(speaker)
+            self._tts_cancel = cancel_ev
+            if on_complete_play is not None:
+                self._deferred_gen += 1
+                my_gen = self._deferred_gen
+                self._pending_track = dict(on_complete_play.get("track") or {})
+            else:
+                my_gen = self._deferred_gen
 
         def _worker() -> None:
+            should_start_deferred = False
             with self._tts_lock:
                 self._tts_active.set()
                 time.sleep(0.12)
@@ -692,6 +763,7 @@ class AudioStreamManager:
                     bytes_per_frame = 4
 
                 preroll_budget = (WS_TTS_PREROLL // (4 // bytes_per_frame)) if use_ws else (CHUNK_BYTES * 24)
+                send_started_at = time.monotonic()
                 try:
                     if use_ws:
                         ws_hub.send_text_sync(
@@ -704,34 +776,64 @@ class AudioStreamManager:
                         sent_bytes = 0
                         next_tick = time.perf_counter()
                         for off in range(0, usable, chunk_size):
+                            if cancel_ev.is_set():
+                                break
                             pkt = payload_pcm[off : off + chunk_size]
                             if not self._send_audio_chunk(sock, speaker_uuid, ip, audio_port, pkt):
                                 break
                             sent_bytes += len(pkt)
                             if sent_bytes <= preroll_budget:
                                 # Ritm blând (~270 KB/s, fără congestie Wi-Fi/TCP) — descarcă complet în PSRAM!
-                                time.sleep(0.014 if use_ws else 0.009)
+                                if cancel_ev.wait(0.014 if use_ws else 0.009):
+                                    break
                                 next_tick = time.perf_counter()
                             else:
                                 next_tick += (len(pkt) // bytes_per_frame) / float(AUDIO_SAMPLE_RATE)
                                 sleep_s = next_tick - time.perf_counter()
                                 if sleep_s > 0:
-                                    time.sleep(sleep_s)
+                                    if cancel_ev.wait(sleep_s):
+                                        break
                                 elif sleep_s < -0.25:
                                     next_tick = time.perf_counter()
-                        # Mic tail de liniște pentru oprire curată
-                        silence = b"\x00" * chunk_size
-                        for _ in range(2 if use_ws else 8):
-                            self._send_audio_chunk(sock, speaker_uuid, ip, audio_port, silence)
-                            time.sleep(0.008)
+                        if not cancel_ev.is_set():
+                            # Mic tail de liniște pentru oprire curată
+                            silence = b"\x00" * chunk_size
+                            for _ in range(2 if use_ws else 8):
+                                self._send_audio_chunk(sock, speaker_uuid, ip, audio_port, silence)
+                                time.sleep(0.008)
                 finally:
-                    if use_ws:
+                    if use_ws and not cancel_ev.is_set():
                         ws_hub.send_text_sync(
                             speaker_uuid,
                             json.dumps({"action": "tts_end"}, separators=(",", ":")),
                             timeout=1.0,
                         )
+                        # Pe Cloud WS, ESP32-S3 pornește redarea TTS abia după tts_end (sau după 4s hold).
+                        # Așteptăm terminarea vorbirii înainte să reluăm sau să pornim muzica!
+                        send_elapsed = time.monotonic() - send_started_at
+                        if send_elapsed < 4.0:
+                            wait_after = tts_duration_s + 0.45
+                        else:
+                            wait_after = max(0.45, tts_duration_s - (send_elapsed - 4.0) + 0.45)
+                        cancel_ev.wait(wait_after)
+                    elif not cancel_ev.is_set():
+                        # Pe LAN UDP redarea merge în timp real; așteptăm doar golirea cozii (~0.45s)
+                        cancel_ev.wait(0.45)
+
                     self._tts_active.clear()
+                    if on_complete_play is not None and not cancel_ev.is_set():
+                        with self._lock:
+                            if self._deferred_gen == my_gen:
+                                should_start_deferred = True
+                                self._pending_track = None
+
+            if should_start_deferred and on_complete_play is not None:
+                self.play_url(
+                    on_complete_play["speaker"],
+                    on_complete_play["stream_url"],
+                    on_complete_play["track"],
+                    http_headers=on_complete_play.get("http_headers"),
+                )
 
         threading.Thread(target=_worker, daemon=True, name="CierraTtsStream").start()
         return True

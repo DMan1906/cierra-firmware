@@ -106,7 +106,7 @@ char deviceUuid[40]     = {0};
 char deviceShortId[8]   = {0};
 char pendingWavPath[64] = {0};
 
-volatile ToneType pendingTone         = TONE_STARTUP_TEST;
+volatile ToneType pendingTone         = TONE_NONE;
 volatile bool     pendingWavFlag      = false;
 volatile bool     audioReady          = false;
 volatile bool     littleFsReady       = false;
@@ -540,13 +540,16 @@ void wsDisconnect(const char* reason = nullptr) {
 }
 
 // --- TRIMITERE COMANDĂ JSON CĂTRE XIAO C6 PRIN UART ---
-void sendToC6(const char* cmd, const char* target, int value, const char* event = nullptr) {
+void sendToC6(const char* cmd, const char* target, int value, const char* event = nullptr, const char* mac = nullptr) {
   JsonDocument doc;
   doc["cmd"] = cmd;
   doc["target"] = target;
   doc["val"] = value;
   if (event && event[0] != '\0') {
     doc["event"] = event;
+  }
+  if (mac && mac[0] != '\0') {
+    doc["mac"] = mac;
   }
   serializeJson(doc, C6Serial);
   C6Serial.println();
@@ -1213,6 +1216,16 @@ void handleJsonCommand(const JsonDocument& doc, JsonDocument* ackOut = nullptr) 
     const char* dev = doc["device"] | "";
     if (dev[0] != '\0') sendToC6("register", dev, 1);
     if (ackOut) (*ackOut)["device"] = dev;
+  } else if (strcmp(action, "discover_devices") == 0) {
+    sendToC6("discover", "all", 1);
+  } else if (strcmp(action, "pair_device") == 0) {
+    const char* dev = doc["device"] | "lampa";
+    const char* mac = doc["mac"] | "";
+    sendToC6("pair", dev, 1, nullptr, mac);
+    if (ackOut) {
+      (*ackOut)["device"] = dev;
+      (*ackOut)["mac"] = mac;
+    }
   } else if (strcmp(action, "play_wav") == 0) {
     const char* file = doc["file"] | "/test.wav";
     strncpy(pendingWavPath, file, sizeof(pendingWavPath) - 1);
