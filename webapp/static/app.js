@@ -260,6 +260,11 @@ function renderChat() {
 function renderMusicStatus() {
   const st = state.musicStatus;
   const active = Boolean(st && st.track);
+  const errEl = $("music-error");
+  if (errEl && st && st.error) {
+    errEl.textContent = `⚠️ ${st.error}`;
+    errEl.classList.remove("hidden");
+  }
   $("now-card")?.classList.toggle("hidden", !active);
   $("music-now-card").classList.toggle("hidden", !active);
   $("mini-player").classList.toggle("hidden", !active);
@@ -500,12 +505,18 @@ async function searchMusic(query) {
 }
 
 async function playTrack(item) {
+  const errEl = $("music-error");
+  if (errEl) { errEl.textContent = ""; errEl.classList.add("hidden"); }
   showToast(`Pornesc ${item.title} pe boxă...`);
   try {
     const res = await api("/api/music/play", { method: "POST", body: JSON.stringify(item) });
     state.musicStatus = res.status;
     renderMusicStatus();
   } catch (err) {
+    if (errEl) {
+      errEl.textContent = `⚠️ ${err.message}`;
+      errEl.classList.remove("hidden");
+    }
     showToast(err.message, true);
   }
 }

@@ -373,7 +373,13 @@ class AudioStreamManager:
     def resume(self) -> None:
         self._pause_event.clear()
 
-    def play_url(self, speaker: dict[str, Any], stream_url: str, track_info: dict[str, Any]) -> None:
+    def play_url(
+        self,
+        speaker: dict[str, Any],
+        stream_url: str,
+        track_info: dict[str, Any],
+        http_headers: dict[str, str] | None = None,
+    ) -> None:
         self.stop()
         self._stop_event.clear()
         self._pause_event.clear()
@@ -386,7 +392,7 @@ class AudioStreamManager:
             self._last_error = ""
             t = threading.Thread(
                 target=self._stream_worker,
-                args=(speaker_uuid, ip, audio_port, stream_url),
+                args=(speaker_uuid, ip, audio_port, stream_url, dict(http_headers or {})),
                 daemon=True,
                 name="CierraMusicStream",
             )
@@ -430,7 +436,14 @@ class AudioStreamManager:
             return True
         return False
 
-    def _stream_worker(self, speaker_uuid: str, ip: str, audio_port: int, stream_url: str) -> None:
+    def _stream_worker(
+        self,
+        speaker_uuid: str,
+        ip: str,
+        audio_port: int,
+        stream_url: str,
+        http_headers: dict[str, str] | None = None,
+    ) -> None:
         try:
             ffmpeg_exe = resolve_ffmpeg_exe()
         except Exception as exc:
@@ -448,17 +461,32 @@ class AudioStreamManager:
             "1",
             "-reconnect_delay_max",
             "5",
-            "-i",
-            stream_url,
-            "-vn",
-            "-f",
-            "s16le",
-            "-ar",
-            str(AUDIO_SAMPLE_RATE),
-            "-ac",
-            str(AUDIO_CHANNELS),
-            "pipe:1",
         ]
+        if http_headers:
+            ua = http_headers.get("User-Agent") or http_headers.get("user-agent")
+            if ua:
+                cmd.extend(["-user_agent", ua])
+            extra_lines = [
+                f"{k}: {v}"
+                for k, v in http_headers.items()
+                if k.lower() not in ("user-agent", "accept-encoding") and v
+            ]
+            if extra_lines:
+                cmd.extend(["-headers", "\r\n".join(extra_lines) + "\r\n"])
+        cmd.extend(
+            [
+                "-i",
+                stream_url,
+                "-vn",
+                "-f",
+                "s16le",
+                "-ar",
+                str(AUDIO_SAMPLE_RATE),
+                "-ac",
+                str(AUDIO_CHANNELS),
+                "pipe:1",
+            ]
+        )
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
             proc = subprocess.Popen(
@@ -475,11 +503,11 @@ class AudioStreamManager:
         with self._lock:
             self._ffmpeg_proc = proc
 
+        total_sent = 0
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
                 use_ws = ws_hub.is_connected(speaker_uuid)
                 chunk_size = WS_CHUNK_BYTES if use_ws else CHUNK_BYTES
-                chunk_dt = (chunk_size // 4) / float(AUDIO_SAMPLE_RATE)
                 preroll_left = WS_MUSIC_PREROLL if use_ws else (CHUNK_BYTES * 16)
                 next_tick = time.perf_counter()
                 assert proc.stdout is not None
@@ -499,6 +527,7 @@ class AudioStreamManager:
 
                     packet = self._scale_pcm(data[:usable])
                     self._send_audio_chunk(sock, speaker_uuid, ip, audio_port, packet)
+                    total_sent += usable
 
                     if preroll_left > 0:
                         preroll_left -= usable
@@ -511,6 +540,11 @@ class AudioStreamManager:
                             time.sleep(sleep_s)
                         elif sleep_s < -0.25:
                             next_tick = time.perf_counter()
+            if total_sent == 0 and not self._stop_event.is_set() and proc.stderr is not None:
+                err_txt = proc.stderr.read().decode("utf-8", errors="ignore").strip()
+                if err_txt:
+                    with self._lock:
+                        self._last_error = f"FFmpeg: {err_txt[:220]}"
         except Exception as exc:
             with self._lock:
                 self._last_error = str(exc)

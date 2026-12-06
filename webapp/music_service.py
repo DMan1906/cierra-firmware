@@ -1,7 +1,12 @@
-"""YouTube Music search and audio stream URL resolution."""
+"""YouTube Music search and audio stream URL resolution (with Deno/Node EJS & optional cookies support)."""
 
 from __future__ import annotations
 
+import base64
+import os
+import shutil
+import tempfile
+from pathlib import Path
 from typing import Any
 
 import yt_dlp
@@ -14,6 +19,92 @@ def _best_thumbnail(thumbnails: list[dict[str, Any]] | None) -> str:
     if not thumbnails:
         return ""
     return thumbnails[-1].get("url", "")
+
+
+def _resolve_cookiefile() -> str | None:
+    """Support optional user YouTube cookies via YOUTUBE_COOKIES_FILE, YOUTUBE_COOKIES_B64, or YOUTUBE_COOKIES."""
+    cookie_path = os.environ.get("YOUTUBE_COOKIES_FILE", "").strip()
+    if cookie_path and Path(cookie_path).is_file():
+        return cookie_path
+
+    raw_b64 = os.environ.get("YOUTUBE_COOKIES_B64", "").strip()
+    raw_txt = os.environ.get("YOUTUBE_COOKIES", "").strip()
+    content = ""
+    if raw_b64:
+        try:
+            content = base64.b64decode(raw_b64).decode("utf-8", errors="ignore").strip()
+        except Exception:
+            content = ""
+    elif raw_txt:
+        # Allow literal \n escaped in single-line env vars
+        content = raw_txt.replace("\\n", "\n").strip()
+
+    if not content:
+        return None
+
+    target = Path(tempfile.gettempdir()) / "cierra_yt_cookies.txt"
+    try:
+        target.write_text(content + "\n", encoding="utf-8")
+        return str(target)
+    except OSError:
+        return None
+
+
+def _detect_js_runtimes() -> dict[str, dict[str, str]]:
+    runtimes: dict[str, dict[str, str]] = {}
+    deno_path = shutil.which("deno")
+    if deno_path:
+        runtimes["deno"] = {"path": deno_path}
+    node_path = shutil.which("node")
+    if node_path:
+        runtimes["node"] = {"path": node_path}
+    return runtimes
+
+
+def _pick_stream_and_headers(info: dict[str, Any]) -> tuple[str, dict[str, str]]:
+    """Extract the best direct audio stream URL and HTTP headers from a yt-dlp info dict."""
+    base_headers = dict(info.get("http_headers") or {})
+
+    # 1. Direct selected format URL
+    direct_url = info.get("url")
+    if direct_url:
+        return str(direct_url), base_headers
+
+    # 2. Adaptive / requested_formats (prefer audio-only)
+    req_fmts = info.get("requested_formats") or []
+    for fmt in req_fmts:
+        if fmt.get("url") and fmt.get("acodec") not in (None, "none") and fmt.get("vcodec") in (None, "none"):
+            hdrs = dict(base_headers)
+            hdrs.update(fmt.get("http_headers") or {})
+            return str(fmt["url"]), hdrs
+    for fmt in req_fmts:
+        if fmt.get("url"):
+            hdrs = dict(base_headers)
+            hdrs.update(fmt.get("http_headers") or {})
+            return str(fmt["url"]), hdrs
+
+    # 3. Scan available formats for best audio stream
+    formats = info.get("formats") or []
+    audio_only = [
+        f for f in formats
+        if f.get("url") and f.get("acodec") not in (None, "none") and f.get("vcodec") in (None, "none")
+    ]
+    if audio_only:
+        audio_only.sort(key=lambda f: float(f.get("abr") or f.get("tbr") or 0), reverse=True)
+        best = audio_only[0]
+        hdrs = dict(base_headers)
+        hdrs.update(best.get("http_headers") or {})
+        return str(best["url"]), hdrs
+
+    any_playable = [f for f in formats if f.get("url") and f.get("acodec") not in (None, "none")]
+    if any_playable:
+        any_playable.sort(key=lambda f: float(f.get("tbr") or 0), reverse=True)
+        best = any_playable[0]
+        hdrs = dict(base_headers)
+        hdrs.update(best.get("http_headers") or {})
+        return str(best["url"]), hdrs
+
+    return "", base_headers
 
 
 def search_youtube_music(query: str, limit: int = 12) -> list[dict[str, Any]]:
@@ -77,22 +168,50 @@ def search_youtube_music(query: str, limit: int = 12) -> list[dict[str, Any]]:
 
 
 def resolve_audio_stream_url(video_id: str) -> dict[str, Any]:
-    """Resolve a direct playable audio URL for a YouTube Music videoId via yt-dlp."""
-    url = f"https://music.youtube.com/watch?v={video_id}"
-    opts = {
-        "format": "bestaudio/best",
+    """Resolve a direct playable audio URL and HTTP headers for a YouTube Music videoId via yt-dlp."""
+    url = f"https://www.youtube.com/watch?v={video_id}"
+    cookiefile = _resolve_cookiefile()
+    js_runtimes = _detect_js_runtimes()
+
+    opts: dict[str, Any] = {
+        "format": "bestaudio[ext=m4a]/bestaudio/best",
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "skip_download": True,
     }
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=False)
-    stream_url = info.get("url")
+    if cookiefile:
+        opts["cookiefile"] = cookiefile
+    if js_runtimes:
+        opts["js_runtimes"] = js_runtimes
+
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except Exception as exc:
+        msg = str(exc)
+        low = msg.lower()
+        if "sign in to confirm" in low or "not a bot" in low or "login_required" in low:
+            raise RuntimeError(
+                "YouTube solicită autentificare pe IP-ul acestui server (VPS). "
+                "Poți seta propriile cookie-uri YouTube în Dokploy -> Environment (YOUTUBE_COOKIES_B64)."
+            ) from exc
+        if "javascript runtime" in low or "n challenge" in low:
+            raise RuntimeError(
+                "Lipsește runtime-ul JS (deno) pentru yt-dlp pe server. Dă Redeploy pe Dokploy cu noul nixpacks.toml."
+            ) from exc
+        raise RuntimeError(msg) from exc
+
+    if not isinstance(info, dict):
+        raise RuntimeError("Nu am putut citi metadatele melodiei din YouTube.")
+
+    stream_url, http_headers = _pick_stream_and_headers(info)
     if not stream_url:
         raise RuntimeError("Nu am putut extrage fluxul audio din YouTube Music.")
+
     return {
         "stream_url": stream_url,
+        "http_headers": http_headers,
         "title": info.get("title", "Melodie"),
         "artist": info.get("artist") or info.get("uploader") or "YouTube Music",
         "duration": info.get("duration_string", ""),

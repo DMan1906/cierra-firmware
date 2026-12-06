@@ -485,6 +485,7 @@ async def api_music_play(body: PlayMusicRequest, user: dict[str, Any] = Depends(
         speaker,
         resolved["stream_url"],
         track,
+        http_headers=resolved.get("http_headers"),
     )
     return {"ok": True, "status": cierra_bridge.audio_manager.get_status()}
 

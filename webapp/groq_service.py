@@ -493,6 +493,7 @@ async def _execute_tool(
             speaker,
             resolved["stream_url"],
             track_meta,
+            http_headers=resolved.get("http_headers"),
         )
         res = {"ok": True, "playing": f"{top['title']} - {top['artist']}"}
         badge = {"type": "music", "label": f"Redă: {top['title']}", "ok": True}
