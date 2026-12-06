@@ -472,7 +472,8 @@ async def api_music_play(body: PlayMusicRequest, user: dict[str, Any] = Depends(
     try:
         resolved = await asyncio.to_thread(music_service.resolve_audio_stream_url, body.video_id)
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Nu am putut porni piesa: {exc}") from exc
+        # Folosim 422 (nu 502) ca proxy-ul Dokploy/Cloudflare să nu ascundă mesajul exact de eroare
+        raise HTTPException(status_code=422, detail=f"Nu am putut porni piesa: {exc}") from exc
 
     track = {
         "video_id": body.video_id,

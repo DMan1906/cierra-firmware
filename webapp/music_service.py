@@ -173,34 +173,69 @@ def resolve_audio_stream_url(video_id: str) -> dict[str, Any]:
     cookiefile = _resolve_cookiefile()
     js_runtimes = _detect_js_runtimes()
 
+    print(
+        f"[MUSIC] Resolving {video_id} | yt-dlp={yt_dlp.version.__version__} "
+        f"| js={list(js_runtimes.keys())} | cookies={bool(cookiefile)}",
+        flush=True,
+    )
+
     opts: dict[str, Any] = {
-        "format": "bestaudio[ext=m4a]/bestaudio/best",
+        "format": "bestaudio[ext=m4a]/bestaudio*/best",
         "quiet": True,
-        "no_warnings": True,
+        "no_warnings": False,
         "noplaylist": True,
         "skip_download": True,
+        "remote_components": ["ejs:github"],
     }
     if cookiefile:
         opts["cookiefile"] = cookiefile
     if js_runtimes:
         opts["js_runtimes"] = js_runtimes
 
+    info: dict[str, Any] | None = None
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
     except Exception as exc:
         msg = str(exc)
         low = msg.lower()
-        if "sign in to confirm" in low or "not a bot" in low or "login_required" in low:
-            raise RuntimeError(
-                "YouTube solicită autentificare pe IP-ul acestui server (VPS). "
-                "Poți seta propriile cookie-uri YouTube în Dokploy -> Environment (YOUTUBE_COOKIES_B64)."
-            ) from exc
-        if "javascript runtime" in low or "n challenge" in low:
-            raise RuntimeError(
-                "Lipsește runtime-ul JS (deno) pentru yt-dlp pe server. Dă Redeploy pe Dokploy cu noul nixpacks.toml."
-            ) from exc
-        raise RuntimeError(msg) from exc
+        # Fallback: extract full format list without selector filter and pick best audio manually
+        if "requested format is not available" in low:
+            fallback_opts = dict(opts)
+            fallback_opts.pop("format", None)
+            fallback_opts["check_formats"] = False
+            try:
+                with yt_dlp.YoutubeDL(fallback_opts) as ydl2:
+                    raw_info = ydl2.extract_info(url, download=False, process=False)
+                if isinstance(raw_info, dict):
+                    fmts = raw_info.get("formats") or []
+                    print(
+                        f"[MUSIC] Fallback formats ({len(fmts)}): "
+                        f"{[(f.get('format_id'), f.get('ext'), f.get('acodec'), f.get('vcodec')) for f in fmts[:12]]}",
+                        flush=True,
+                    )
+                    cand_url, _ = _pick_stream_and_headers(raw_info)
+                    if cand_url:
+                        info = raw_info
+            except Exception:
+                pass
+
+        if info is None:
+            if "sign in to confirm" in low or "not a bot" in low or "login_required" in low:
+                raise RuntimeError(
+                    "YouTube solicită autentificare pe IP-ul acestui server (VPS). "
+                    "Actualizează YOUTUBE_COOKIES_B64 în Dokploy -> Environment."
+                ) from exc
+            if "javascript runtime" in low or "n challenge" in low:
+                raise RuntimeError(
+                    "Lipsește runtime-ul JS (deno/node) pentru yt-dlp pe server. Dă Redeploy pe Dokploy."
+                ) from exc
+            if "requested format is not available" in low:
+                raise RuntimeError(
+                    "YouTube nu a returnat niciun flux audio accesibil pentru această piesă "
+                    "(verifică logul Dokploy pentru avertismentele yt-dlp / deno / cookies)."
+                ) from exc
+            raise RuntimeError(msg) from exc
 
     if not isinstance(info, dict):
         raise RuntimeError("Nu am putut citi metadatele melodiei din YouTube.")
