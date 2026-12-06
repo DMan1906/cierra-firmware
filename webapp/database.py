@@ -96,6 +96,14 @@ def init_db() -> None:
                 tts_voice TEXT NOT NULL DEFAULT 'ro-RO-AlinaNeural',
                 tts_enabled INTEGER NOT NULL DEFAULT 1
             );
+
+            CREATE TABLE IF NOT EXISTS claim_codes (
+                code TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                speaker_name TEXT NOT NULL DEFAULT 'Boxa Cierra',
+                expires_at REAL NOT NULL,
+                claimed_uuid TEXT NOT NULL DEFAULT ''
+            );
             """
         )
 
@@ -291,6 +299,94 @@ def update_device_state_by_speaker_uuid(uuid_str: str, slug: str, state: int) ->
             (int(bool(state)), sp["user_id"], clean_slug),
         )
         return cur.rowcount > 0
+
+
+# --- ZERO-UUID SETUP CLAIM CODES (BLE / SOFTAP AUTO-PAIRING) ---
+def create_claim_code(user_id: int, speaker_name: str = "Boxa Cierra", ttl_sec: int = 600) -> dict[str, Any]:
+    now = time.time()
+    clean_name = speaker_name.strip() or "Boxa Cierra"
+    with get_db() as conn:
+        conn.execute("DELETE FROM claim_codes WHERE expires_at < ?", (now,))
+        code = ""
+        for _ in range(20):
+            candidate = f"{secrets.randbelow(900000) + 100000}"
+            if not conn.execute("SELECT 1 FROM claim_codes WHERE code = ?", (candidate,)).fetchone():
+                code = candidate
+                break
+        if not code:
+            code = secrets.token_hex(3).upper()
+        expires_at = now + ttl_sec
+        conn.execute(
+            "INSERT INTO claim_codes (code, user_id, speaker_name, expires_at, claimed_uuid) VALUES (?, ?, ?, ?, '')",
+            (code, user_id, clean_name, expires_at),
+        )
+    return {"code": code, "speaker_name": clean_name, "expires_at": expires_at}
+
+
+def consume_claim_code(
+    code: str,
+    uuid_str: str,
+    *,
+    ip: str = "",
+    volume: int | None = None,
+) -> dict[str, Any] | None:
+    clean_code = code.strip()
+    clean_uuid = uuid_str.strip().lower()
+    if not clean_code or len(clean_uuid) < 8:
+        return None
+    now = time.time()
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM claim_codes WHERE code = ?", (clean_code,)).fetchone()
+        if not row or row["expires_at"] < now:
+            return None
+        user_id = row["user_id"]
+        sp_name = row["speaker_name"] or "Boxa Cierra"
+
+        # Physical setup mode allows reclaiming / transferring speaker UUID to this account
+        existing = conn.execute("SELECT * FROM speakers WHERE uuid = ?", (clean_uuid,)).fetchone()
+        if existing:
+            conn.execute(
+                """
+                UPDATE speakers
+                SET user_id = ?, name = ?, ip = COALESCE(NULLIF(?, ''), ip),
+                    volume = COALESCE(?, volume), last_seen = ?
+                WHERE id = ?
+                """,
+                (user_id, sp_name, ip.strip(), volume, now, existing["id"]),
+            )
+            sp_row = conn.execute("SELECT * FROM speakers WHERE id = ?", (existing["id"],)).fetchone()
+        else:
+            cur = conn.execute(
+                """
+                INSERT INTO speakers (user_id, uuid, name, ip, audio_port, cmd_port, volume, last_seen, created_at)
+                VALUES (?, ?, ?, ?, 4444, 4445, ?, ?, ?)
+                """,
+                (user_id, clean_uuid, sp_name, ip.strip() or "cloud-ws", volume if volume is not None else 100, now, now),
+            )
+            sp_row = conn.execute("SELECT * FROM speakers WHERE id = ?", (cur.lastrowid,)).fetchone()
+
+        conn.execute("UPDATE claim_codes SET claimed_uuid = ? WHERE code = ?", (clean_uuid, clean_code))
+        return {"user_id": user_id, "speaker": dict(sp_row)}
+
+
+def get_claim_status(user_id: int, code: str) -> dict[str, Any]:
+    clean_code = code.strip()
+    now = time.time()
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT * FROM claim_codes WHERE code = ? AND user_id = ?",
+            (clean_code, user_id),
+        ).fetchone()
+        if not row:
+            return {"claimed": False, "expired": True, "speaker": None}
+        claimed_uuid = row["claimed_uuid"]
+        if claimed_uuid:
+            sp = conn.execute(
+                "SELECT * FROM speakers WHERE uuid = ? AND user_id = ?",
+                (claimed_uuid, user_id),
+            ).fetchone()
+            return {"claimed": True, "expired": False, "speaker": dict(sp) if sp else None}
+        return {"claimed": False, "expired": row["expires_at"] < now, "speaker": None}
 
 
 # --- ACCESSORY DEVICES (ESP-NOW C6 NODES) ---

@@ -169,33 +169,45 @@
             <button class="btn ghost compact tone-btn" data-tone="alert" type="button">Alert</button>
           </div>
 
-          <button id="sp-unlink-btn" class="btn danger-outline full" type="button">Deconectează boxa din cont</button>
+          <div class="two-col" style="margin-bottom:10px">
+            <button id="sp-setup-mode-btn" class="btn ghost compact" type="button">Reconfigurează Wi-Fi</button>
+            <button id="sp-unlink-btn" class="btn danger-outline compact" type="button">Deconectează</button>
+          </div>
         </div>
 
-        <div class="card">
-          <div class="card-head">
-            <h3>Conectează boxă prin UUID</h3>
-            <button id="discover-btn" class="btn ghost compact" type="button">Scanează Wi-Fi</button>
-          </div>
-          <div id="discovered-list" class="discovered-list hidden"></div>
-          <form id="link-speaker-form">
-            <label class="field">
-              <span>UUID unic al boxei Cierra</span>
-              <input id="link-uuid" type="text" placeholder="ex. c1e44a00-xxxx-4xxx-8xxx-xxxxxxxxxxxx" required />
-            </label>
-            <div class="two-col">
-              <label class="field">
-                <span>Nume boxă</span>
-                <input id="link-name" type="text" value="Boxa Cierra" />
-              </label>
-              <label class="field">
-                <span>IP (opțional)</span>
-                <input id="link-ip" type="text" placeholder="auto Wi-Fi" />
-              </label>
-            </div>
-            <button class="btn primary full" type="submit">Asociază boxa în cont</button>
-          </form>
+        <div class="card setup-cta-card">
+          <h3>Configurare boxă nouă</h3>
+          <p class="muted" style="margin-bottom:12px">Scanează automat boxa din apropiere prin Bluetooth (sau Wi-Fi Hotspot pe iPhone), setează Wi-Fi-ul și o asociază direct în cont fără UUID manual.</p>
+          <button id="open-setup-wizard" class="btn primary full" type="button">+ Configurează boxă Cierra</button>
         </div>
+
+        <details class="card advanced-details">
+          <summary>Opțiuni avansate (UUID manual / Scanare rețea)</summary>
+          <div style="margin-top:12px">
+            <div class="card-head">
+              <h3>Asociere directă</h3>
+              <button id="discover-btn" class="btn ghost compact" type="button">Scanează</button>
+            </div>
+            <div id="discovered-list" class="discovered-list hidden"></div>
+            <form id="link-speaker-form">
+              <label class="field">
+                <span>UUID unic al boxei Cierra</span>
+                <input id="link-uuid" type="text" placeholder="ex. c1e44a00-xxxx-4xxx-8xxx-xxxxxxxxxxxx" required />
+              </label>
+              <div class="two-col">
+                <label class="field">
+                  <span>Nume boxă</span>
+                  <input id="link-name" type="text" value="Boxa Cierra" />
+                </label>
+                <label class="field">
+                  <span>IP (opțional)</span>
+                  <input id="link-ip" type="text" placeholder="auto" />
+                </label>
+              </div>
+              <button class="btn ghost full" type="submit">Asociază manual</button>
+            </form>
+          </div>
+        </details>
 
         <div class="card">
           <h3>Setări AI (Groq) & Voce TTS</h3>
@@ -314,6 +326,80 @@
           </label>
           <button class="btn primary full" type="submit">Salvează și sincronizează cu boxa</button>
         </form>
+      </div>
+    </div>
+
+    <!-- BOTTOM SHEET: ZERO-UUID SETUP WIZARD (WEB BLUETOOTH + SOFTAP FALLBACK) -->
+    <div id="setup-wizard-modal" class="modal-backdrop hidden">
+      <div class="bottom-sheet">
+        <div class="sheet-handle"></div>
+        <div class="card-head">
+          <h3>Configurare boxă Cierra</h3>
+          <button id="close-setup-wizard" class="icon-btn" type="button" aria-label="Închide">✕</button>
+        </div>
+
+        <div class="auth-tabs" style="margin-bottom:14px">
+          <button id="wiz-mode-ble" class="auth-tab active" type="button">Bluetooth (Android)</button>
+          <button id="wiz-mode-ap" class="auth-tab" type="button">Hotspot Wi-Fi (iPhone)</button>
+        </div>
+
+        <!-- BLE FLOW -->
+        <div id="wiz-ble-pane">
+          <div id="wiz-ble-step1">
+            <p class="muted" style="margin-bottom:12px">
+              Asigură-te că boxa Cierra este pornită în Setup Mode (prima pornire sau ține butonul <strong>BOOT</strong> 3 secunde).
+            </p>
+            <button id="wiz-ble-scan" class="btn primary full" type="button">Scanează boxe prin Bluetooth</button>
+            <p id="wiz-ble-note" class="muted" style="margin-top:10px"></p>
+          </div>
+
+          <form id="wiz-ble-step2" class="hidden">
+            <div class="found-pill" id="wiz-ble-found">Boxă găsită: Cierra</div>
+            <label class="field">
+              <span>Nume boxă în cont</span>
+              <input id="wiz-speaker-name" type="text" value="Boxa Cierra" required maxlength="40" />
+            </label>
+            <label class="field">
+              <span>Rețea Wi-Fi (2.4 GHz)</span>
+              <select id="wiz-wifi-select" class="hidden" style="margin-bottom:6px"></select>
+              <input id="wiz-wifi-ssid" type="text" placeholder="Numele rețelei Wi-Fi" required />
+            </label>
+            <label class="field">
+              <span>Parolă Wi-Fi</span>
+              <input id="wiz-wifi-pass" type="password" placeholder="Parola rețelei Wi-Fi" />
+            </label>
+            <button id="wiz-ble-send" class="btn primary full" type="submit">Trimite Wi-Fi și asociază boxa</button>
+          </form>
+        </div>
+
+        <!-- SOFTAP / IPHONE FALLBACK FLOW -->
+        <div id="wiz-ap-pane" class="hidden">
+          <label class="field">
+            <span>Nume boxă în cont</span>
+            <input id="wiz-ap-name" type="text" value="Boxa Cierra" maxlength="40" />
+          </label>
+          <div class="claim-box">
+            <div class="muted">Cod de asociere (valabil 10 min)</div>
+            <div id="wiz-ap-code" class="claim-digits">------</div>
+            <div class="two-col" style="margin-top:8px">
+              <button id="wiz-copy-code" class="btn ghost compact" type="button">Copiază cod</button>
+              <button id="wiz-copy-host" class="btn ghost compact" type="button">Copiază server</button>
+            </div>
+          </div>
+          <ol class="setup-steps">
+            <li>Conectează telefonul la Wi-Fi-ul <strong>Cierra-Setup-XXXX</strong>.</li>
+            <li>Deschide <strong>http://192.168.4.1</strong> (sau pagina care apare automat).</li>
+            <li>Introdu Wi-Fi-ul casei, serverul <strong id="wiz-host-label"></strong> și codul de mai sus, apoi apasă Salvează.</li>
+          </ol>
+        </div>
+
+        <!-- WAITING / SUCCESS STEP -->
+        <div id="wiz-waiting" class="hidden" style="text-align:center;padding:14px 4px">
+          <div class="spinner" id="wiz-spinner"></div>
+          <h4 id="wiz-wait-title" style="margin:12px 0 6px">Se conectează boxa la Wi-Fi...</h4>
+          <p id="wiz-wait-sub" class="muted">Aștept ca boxa Cierra să se asocieze automat în contul tău.</p>
+          <button id="wiz-done-btn" class="btn primary full hidden" style="margin-top:14px" type="button">Gata, începe</button>
+        </div>
       </div>
     </div>
   </div>

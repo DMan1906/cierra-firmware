@@ -2,75 +2,101 @@
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <WiFiUdp.h>
+#include <WebServer.h>
+#include <DNSServer.h>
+#include <Preferences.h>
+#include <BLE.h>
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
 #include <LittleFS.h>
 #include <math.h>
 #include <string.h>
 
-// --- CONFIGURARE REȚEA, CLOUD DOKPLOY, MQTT & UDP ---
-const char* WIFI_SSID   = "DIGI-H5FA";
-const char* WIFI_PASS   = "As6hfz7Yub";
+// --- CONFIGURARE IMPLICITĂ (folosită doar dacă NVS este gol; altfel se încarcă din NVS) ---
+const char* DEFAULT_WIFI_SSID   = ""; // Lasă gol ca să intre direct în Setup Mode (BLE + SoftAP) la prima pornire
+const char* DEFAULT_WIFI_PASS   = "";
+const char* DEFAULT_CLOUD_HOST  = ""; // Completat automat din WebApp prin Bluetooth/Setup
+constexpr uint16_t DEFAULT_CLOUD_PORT = 443;
+constexpr bool     DEFAULT_CLOUD_TLS  = true;
 
-// Lasă CLOUD_HOST gol ("") pentru mod doar LAN, sau pune domeniul tău Dokploy (ex. "cierra.domeniul-tau.ro")
-const char*        CLOUD_HOST = "";
-constexpr uint16_t CLOUD_PORT = 443;   // 443 pentru Dokploy HTTPS (wss://), 8000 pentru test local ws://
-constexpr bool     CLOUD_TLS  = true;  // true = wss:// (Dokploy), false = ws://
-
-const char* MQTT_BROKER = "192.168.1.100"; // IP server Mosquitto / FastAPI (opțional)
-constexpr int      MQTT_PORT      = 1883;
-constexpr uint16_t UDP_AUDIO_PORT = 4444;  // Receptor streaming PCM 24 kHz stereo 16-bit + discovery
-constexpr uint16_t UDP_CMD_PORT   = 4445;  // Receptor comenzi JSON directe din WebApp
+const char* MQTT_BROKER = "192.168.1.100"; // IP server Mosquitto (opțional)
+constexpr int      MQTT_PORT          = 1883;
+constexpr uint16_t UDP_AUDIO_PORT     = 4444; // Receptor streaming PCM 24 kHz stereo 16-bit + discovery
+constexpr uint16_t UDP_CMD_PORT       = 4445; // Receptor comenzi JSON directe LAN
+constexpr uint32_t WIFI_FAIL_SETUP_MS = 25000; // După 25s fără Wi-Fi -> intră automat în Setup Mode
 
 // --- PINOUT XIAO ESP32-S3 (conform Schema 1 & Schema 2) ---
-constexpr int PIN_AUDIO_L = 1;   // D0 -> R1(220) / R2(47) / C1(0.47uF) / C2(2.2uF) -> PAM8403 L
-constexpr int PIN_AUDIO_R = 2;   // D1 -> R1(220) / R2(47) / C1(0.47uF) / C2(2.2uF) -> PAM8403 B (R)
-constexpr int PIN_UART_TX = 43;  // D6 -> XIAO C6 D7 (RX)
-constexpr int PIN_UART_RX = 44;  // D7 -> XIAO C6 D6 (TX)
+constexpr int PIN_AUDIO_L  = 1;   // D0 -> R1(220) / R2(47) / C1(0.47uF) / C2(2.2uF) -> PAM8403 L
+constexpr int PIN_AUDIO_R  = 2;   // D1 -> R1(220) / R2(47) / C1(0.47uF) / C2(2.2uF) -> PAM8403 B (R)
+constexpr int PIN_UART_TX  = 43;  // D6 -> XIAO C6 D7 (RX)
+constexpr int PIN_UART_RX  = 44;  // D7 -> XIAO C6 D6 (TX)
+constexpr int PIN_SETUP_BTN = 0;  // Buton BOOT de pe XIAO S3 (ținut 3s -> Setup Mode / Re-pair)
+
+// --- BLE GATT UUIDs PENTRU SETUP ZERO-UUID (Web Bluetooth Android) ---
+static const BLEUUID CIERRA_BLE_SVC_UUID("c1e44a00-0001-4000-8000-00805f9b34fb");
+static const BLEUUID CIERRA_BLE_INFO_UUID("c1e44a00-0002-4000-8000-00805f9b34fb");
+static const BLEUUID CIERRA_BLE_SCAN_UUID("c1e44a00-0003-4000-8000-00805f9b34fb");
+static const BLEUUID CIERRA_BLE_CFG_UUID("c1e44a00-0004-4000-8000-00805f9b34fb");
+static const BLEUUID CIERRA_BLE_STAT_UUID("c1e44a00-0005-4000-8000-00805f9b34fb");
 
 // --- PARAMETRI AUDIO PWM (10-bit @ 78.125 kHz pe APB 80 MHz) ---
-constexpr uint32_t PWM_FREQ_HZ        = 78125;
-constexpr uint8_t  PWM_RES_BITS       = 10;
-constexpr int      PWM_MID            = 512;   // Punct median 1.65V
-constexpr int32_t  PWM_MAX_AMP        = 500;   // Rezoluție completă 10-bit (după atenuatorul hardware 220/47 ohm)
-constexpr uint32_t SAMPLE_RATE        = 24000; // Streaming UDP: 24 kHz stereo 16-bit
-constexpr uint32_t TONE_FADE_MS       = 5;     // Rampă fade-in/fade-out 5 ms anti-clic
+constexpr uint32_t PWM_FREQ_HZ  = 78125;
+constexpr uint8_t  PWM_RES_BITS = 10;
+constexpr int      PWM_MID      = 512;   // Punct median 1.65V
+constexpr int32_t  PWM_MAX_AMP  = 500;   // Rezoluție completă 10-bit (după atenuatorul hardware 220/47 ohm)
+constexpr uint32_t SAMPLE_RATE  = 24000; // Streaming UDP/WSS: 24 kHz stereo 16-bit
+constexpr uint32_t TONE_FADE_MS = 5;     // Rampă fade-in/fade-out 5 ms anti-clic
 
-// --- RING BUFFER LOCK-FREE PENTRU STREAMING UDP (32 KB = ~340 ms) ---
-constexpr uint32_t RING_SIZE       = 32768; // Putere a lui 2
+// --- RING BUFFER LOCK-FREE PENTRU STREAMING (32 KB = ~340 ms) ---
+constexpr uint32_t RING_SIZE       = 32768;
 constexpr uint32_t RING_MASK       = RING_SIZE - 1;
-constexpr uint32_t START_THRESHOLD = 8192;  // Pre-buffer ~85 ms
+constexpr uint32_t START_THRESHOLD = 8192;
 
 uint8_t ringBuf[RING_SIZE];
 volatile uint32_t writePos = 0;
 volatile uint32_t readPos  = 0;
 
-// --- STARE GLOBALĂ & COMENZI AUDIO ---
+// --- CONFIGURAȚIE PERSISTENTĂ DIN NVS ---
+struct CierraConfig {
+  String   wifiSsid;
+  String   wifiPass;
+  String   cloudHost;
+  uint16_t cloudPort = DEFAULT_CLOUD_PORT;
+  bool     cloudTls  = DEFAULT_CLOUD_TLS;
+  String   claimCode;
+};
+
+CierraConfig cfg;
+Preferences  prefs;
+
+// --- STARE GLOBALĂ ---
 enum ToneType { TONE_NONE, TONE_STARTUP_TEST, TONE_NOTIFY, TONE_ALERT };
 
-char deviceUuid[40] = {0};
+char deviceUuid[40]     = {0};
+char deviceShortId[8]   = {0};
 char pendingWavPath[64] = {0};
 
-volatile ToneType pendingTone      = TONE_STARTUP_TEST;
-volatile bool     pendingWavFlag   = false;
-volatile bool     audioReady       = false;
-volatile bool     littleFsReady    = false;
-volatile bool     c6Online         = false;
-volatile bool     isPlayingUdp     = false;
-volatile int32_t  volumePercent    = 100;  // 0..100% -> 0..PWM_MAX_AMP
-volatile uint32_t pwmActualFreq    = 0;
-volatile uint32_t udpPacketsRx     = 0;
-volatile uint32_t udpBytesRx       = 0;
-volatile uint32_t udpBytesDrop     = 0;
-volatile uint32_t audioUnderruns   = 0;
+volatile ToneType pendingTone         = TONE_STARTUP_TEST;
+volatile bool     pendingWavFlag      = false;
+volatile bool     audioReady          = false;
+volatile bool     littleFsReady       = false;
+volatile bool     c6Online            = false;
+volatile bool     isPlayingUdp        = false;
+volatile bool     setupModeActive     = false;
+volatile bool     requestReboot       = false;
+volatile bool     requestFactoryReset = false;
+volatile int32_t  volumePercent       = 100;
+volatile uint32_t pwmActualFreq       = 0;
+volatile uint32_t udpPacketsRx        = 0;
+volatile uint32_t udpBytesRx          = 0;
+volatile uint32_t udpBytesDrop        = 0;
+volatile uint32_t audioUnderruns      = 0;
 
-HardwareSerial C6Serial(1);
-WiFiClient wifiClient;
-PubSubClient mqtt(wifiClient);
-WiFiUDP udpAudio;
-WiFiUDP udpCmd;
-
-// Client WebSocket outbound către serverul Dokploy (fără librării externe)
+HardwareSerial   C6Serial(1);
+WiFiClient       wifiClient;
+PubSubClient     mqtt(wifiClient);
+WiFiUDP          udpAudio;
+WiFiUDP          udpCmd;
 WiFiClientSecure wsTlsClient;
 WiFiClient       wsPlainClient;
 Client*          wsClient         = nullptr;
@@ -79,8 +105,89 @@ volatile bool    cloudWsConnected = false;
 IPAddress lastControllerIp(0, 0, 0, 0);
 uint16_t  lastControllerEventPort = 4446;
 
+// --- OBIECTE SETUP MODE (BLE + SoftAP Captive Portal) ---
+WebServer         setupHttp(80);
+DNSServer         setupDns;
+BLECharacteristic bleStatChr;
+String            scannedNetworksJson = "[]";
+String            bleRxAccum          = "";
+volatile bool     pendingBleConfig    = false;
+String            pendingBlePayload   = "";
+
+// --- GENERARE UUID UNIC DIN EFUSE MAC ---
+void initDeviceUuid() {
+  uint64_t mac = ESP.getEfuseMac();
+  uint32_t low = (uint32_t)(mac & 0xFFFFFFFFULL);
+  uint16_t hi  = (uint16_t)((mac >> 32) & 0xFFFFULL);
+  snprintf(deviceUuid, sizeof(deviceUuid),
+           "c1e44a00-%04x-4%03x-8%03x-%08lx%04x",
+           (unsigned)hi,
+           (unsigned)((low >> 20) & 0x0FFFU),
+           (unsigned)((low >> 8) & 0x0FFFU),
+           (unsigned long)low,
+           (unsigned)hi);
+  snprintf(deviceShortId, sizeof(deviceShortId), "%04X", (unsigned)(low & 0xFFFFU));
+}
+
+// --- PERSISTENȚĂ NVS (Preferences) ---
+void loadConfigFromNvs() {
+  prefs.begin("cierra", true);
+  cfg.wifiSsid  = prefs.getString("ssid", DEFAULT_WIFI_SSID);
+  cfg.wifiPass  = prefs.getString("pass", DEFAULT_WIFI_PASS);
+  cfg.cloudHost = prefs.getString("chost", DEFAULT_CLOUD_HOST);
+  cfg.cloudPort = prefs.getUShort("cport", DEFAULT_CLOUD_PORT);
+  cfg.cloudTls  = prefs.getBool("ctls", DEFAULT_CLOUD_TLS);
+  cfg.claimCode = prefs.getString("claim", "");
+  prefs.end();
+}
+
+void saveConfigToNvs(const String& ssid, const String& pass, const String& host,
+                     uint16_t port, bool tls, const String& claim) {
+  prefs.begin("cierra", false);
+  prefs.putString("ssid", ssid);
+  prefs.putString("pass", pass);
+  prefs.putString("chost", host);
+  prefs.putUShort("cport", port);
+  prefs.putBool("ctls", tls);
+  prefs.putString("claim", claim);
+  prefs.end();
+}
+
+void clearClaimCodeInNvs() {
+  if (cfg.claimCode.isEmpty()) return;
+  cfg.claimCode = "";
+  prefs.begin("cierra", false);
+  prefs.putString("claim", "");
+  prefs.end();
+}
+
+void clearWifiAndEnterSetup() {
+  Serial.println("[SETUP] Resetare Wi-Fi din NVS și repornire în Setup Mode...");
+  prefs.begin("cierra", false);
+  prefs.putString("ssid", "");
+  prefs.putString("pass", "");
+  prefs.putString("claim", "");
+  prefs.end();
+  delay(250);
+  ESP.restart();
+}
+
+inline int32_t currentAmplitude() {
+  int32_t v = volumePercent;
+  if (v < 0) v = 0;
+  if (v > 100) v = 100;
+  return (PWM_MAX_AMP * v) / 100;
+}
+
+inline int clampPwmDuty(int val) {
+  if (val < 0) return 0;
+  if (val > 1023) return 1023;
+  return val;
+}
+
+// --- RING BUFFER & WEBSOCKET HELPERS ---
 void enqueueAudioPcm(const uint8_t* data, size_t len) {
-  len &= ~3U; // Aliniere la frame-uri stereo 16-bit (4 bytes)
+  len &= ~3U;
   if (len == 0) return;
 
   uint32_t used = writePos - readPos;
@@ -157,34 +264,6 @@ void wsDisconnect() {
   cloudWsConnected = false;
 }
 
-// --- GENERARE UUID UNIC DIN EFUSE MAC ---
-void initDeviceUuid() {
-  uint64_t mac = ESP.getEfuseMac();
-  uint32_t low = (uint32_t)(mac & 0xFFFFFFFFULL);
-  uint16_t hi  = (uint16_t)((mac >> 32) & 0xFFFFULL);
-  // Format UUID determinist (stabil între reboot-uri, unic per placă)
-  snprintf(deviceUuid, sizeof(deviceUuid),
-           "c1e44a00-%04x-4%03x-8%03x-%08lx%04x",
-           (unsigned)hi,
-           (unsigned)((low >> 20) & 0x0FFFU),
-           (unsigned)((low >> 8) & 0x0FFFU),
-           (unsigned long)low,
-           (unsigned)hi);
-}
-
-inline int32_t currentAmplitude() {
-  int32_t v = volumePercent;
-  if (v < 0) v = 0;
-  if (v > 100) v = 100;
-  return (PWM_MAX_AMP * v) / 100;
-}
-
-inline int clampPwmDuty(int val) {
-  if (val < 0) return 0;
-  if (val > 1023) return 1023;
-  return val;
-}
-
 // --- TRIMITERE COMANDĂ JSON CĂTRE XIAO C6 PRIN UART ---
 void sendToC6(const char* cmd, const char* target, int value, const char* event = nullptr) {
   JsonDocument doc;
@@ -199,7 +278,6 @@ void sendToC6(const char* cmd, const char* target, int value, const char* event 
 }
 
 // --- GENERARE TON STEREO PWM CU RAMPĂ FADE-IN / FADE-OUT DE 5 MS ---
-// channel: 0 = Left, 1 = Right, 2 = Both
 void playTonePWM(float freqHz, uint32_t durationMs, uint8_t channel) {
   if (!audioReady || durationMs == 0) return;
 
@@ -255,18 +333,14 @@ void playWavFromLittleFS(const char* path) {
 
   size_t fileSize = f.size();
   if (fileSize < 44) {
-    Serial.println("[WAV] Fișier prea mic pentru header WAV.");
     f.close();
     return;
   }
 
   uint8_t* buf = (uint8_t*)ps_malloc(fileSize);
   bool usedPsram = (buf != nullptr);
+  if (!buf) buf = (uint8_t*)malloc(fileSize);
   if (!buf) {
-    buf = (uint8_t*)malloc(fileSize);
-  }
-  if (!buf) {
-    Serial.printf("[WAV] Memorie insuficientă pentru %u bytes.\n", (unsigned)fileSize);
     f.close();
     return;
   }
@@ -274,17 +348,13 @@ void playWavFromLittleFS(const char* path) {
   size_t bytesRead = f.read(buf, fileSize);
   f.close();
   if (bytesRead < 44 || memcmp(buf, "RIFF", 4) != 0 || memcmp(buf + 8, "WAVE", 4) != 0) {
-    Serial.println("[WAV] Header RIFF/WAVE invalid.");
     free(buf);
     return;
   }
 
-  uint16_t audioFormat = 0;
-  uint16_t numChannels = 0;
-  uint32_t wavSampleRate = 0;
-  uint16_t bitsPerSample = 0;
+  uint16_t audioFormat = 0, numChannels = 0, bitsPerSample = 0;
+  uint32_t wavSampleRate = 0, dataSize = 0;
   const uint8_t* dataPtr = nullptr;
-  uint32_t dataSize = 0;
 
   size_t pos = 12;
   while (pos + 8 <= bytesRead) {
@@ -307,15 +377,12 @@ void playWavFromLittleFS(const char* path) {
       dataSize = chunkSize;
       break;
     }
-
     pos += 8 + chunkSize + (chunkSize & 1U);
   }
 
   if (audioFormat != 1 || !dataPtr || dataSize == 0 || wavSampleRate == 0 ||
       (numChannels != 1 && numChannels != 2) ||
       (bitsPerSample != 8 && bitsPerSample != 16)) {
-    Serial.printf("[WAV] Format nesuportat (fmt=%u ch=%u sr=%lu bits=%u)\n",
-                  audioFormat, numChannels, (unsigned long)wavSampleRate, bitsPerSample);
     free(buf);
     return;
   }
@@ -325,16 +392,14 @@ void playWavFromLittleFS(const char* path) {
   uint32_t fadeFrames = (wavSampleRate * TONE_FADE_MS) / 1000;
   if (fadeFrames * 2 > totalFrames) fadeFrames = totalFrames / 2;
 
-  Serial.printf("[WAV] Redare %s din %s (%u ch, %lu Hz, %u-bit, %lu frames)\n",
+  Serial.printf("[WAV] Redare %s din %s (%u ch, %lu Hz, %u-bit)\n",
                 path, usedPsram ? "PSRAM" : "RAM",
-                numChannels, (unsigned long)wavSampleRate, bitsPerSample, (unsigned long)totalFrames);
+                numChannels, (unsigned long)wavSampleRate, bitsPerSample);
 
   int64_t startUs = esp_timer_get_time();
   for (uint32_t i = 0; i < totalFrames; i++) {
     const uint8_t* frame = dataPtr + (size_t)i * bytesPerFrame;
-    int32_t sL = 0;
-    int32_t sR = 0;
-
+    int32_t sL = 0, sR = 0;
     if (bitsPerSample == 8) {
       sL = ((int32_t)frame[0] - 128) << 8;
       sR = (numChannels == 2) ? (((int32_t)frame[1] - 128) << 8) : sL;
@@ -349,21 +414,15 @@ void playWavFromLittleFS(const char* path) {
 
     int32_t amp = currentAmplitude();
     if (fadeFrames > 0) {
-      if (i < fadeFrames) {
-        amp = (amp * (int32_t)i) / (int32_t)fadeFrames;
-      } else if (i >= totalFrames - fadeFrames) {
-        amp = (amp * (int32_t)(totalFrames - 1 - i)) / (int32_t)fadeFrames;
-      }
+      if (i < fadeFrames) amp = (amp * (int32_t)i) / (int32_t)fadeFrames;
+      else if (i >= totalFrames - fadeFrames) amp = (amp * (int32_t)(totalFrames - 1 - i)) / (int32_t)fadeFrames;
     }
 
-    int outL = clampPwmDuty(PWM_MID + ((sL * amp) >> 15));
-    int outR = clampPwmDuty(PWM_MID + ((sR * amp) >> 15));
-    ledcWrite(PIN_AUDIO_L, outL);
-    ledcWrite(PIN_AUDIO_R, outR);
+    ledcWrite(PIN_AUDIO_L, clampPwmDuty(PWM_MID + ((sL * amp) >> 15)));
+    ledcWrite(PIN_AUDIO_R, clampPwmDuty(PWM_MID + ((sR * amp) >> 15)));
 
     int64_t targetUs = startUs + ((int64_t)(i + 1) * 1000000LL) / (int64_t)wavSampleRate;
     while (esp_timer_get_time() < targetUs) {}
-
     if ((i & 511U) == 0) taskYIELD();
   }
 
@@ -374,8 +433,6 @@ void playWavFromLittleFS(const char* path) {
 
 // --- CORE 1: TASK AUDIO DEDICAT (PWM 10-bit @ 78.125 kHz) ---
 void audioTask(void* pvParameters) {
-  // Core 3.x/4.x folosește implicit XTAL 40 MHz pe ESP32-S3 (max ~39 kHz @ 10-bit).
-  // Comutăm pe APB 80 MHz pentru a obține exact 78.125 kHz @ 10-bit.
   bool clkOk = ledcSetClockSource(LEDC_USE_APB_CLK);
   const uint32_t candidateFreqs[] = {PWM_FREQ_HZ, 78000, 62500};
   bool attached = false;
@@ -401,9 +458,7 @@ void audioTask(void* pvParameters) {
                   (unsigned long)pwmActualFreq, PWM_MID, (long)PWM_MAX_AMP);
   } else {
     Serial.printf("[AUDIO] EROARE init PWM! clkOk=%d\n", clkOk);
-    for (;;) {
-      vTaskDelay(pdMS_TO_TICKS(1000));
-    }
+    for (;;) vTaskDelay(pdMS_TO_TICKS(1000));
   }
 
   bool playingUdp = false;
@@ -411,7 +466,6 @@ void audioTask(void* pvParameters) {
   uint64_t framesPlayed = 0;
 
   for (;;) {
-    // 1. Prioritate pentru redare fișier WAV din LittleFS/PSRAM
     if (pendingWavFlag) {
       pendingWavFlag = false;
       playingUdp = false;
@@ -423,7 +477,6 @@ void audioTask(void* pvParameters) {
       continue;
     }
 
-    // 2. Tonuri locale (startup / notify / alert) cu fade 5 ms
     ToneType job = pendingTone;
     if (job != TONE_NONE) {
       pendingTone = TONE_NONE;
@@ -431,12 +484,11 @@ void audioTask(void* pvParameters) {
       isPlayingUdp = false;
 
       if (job == TONE_STARTUP_TEST) {
-        Serial.println("[AUDIO] Startup test: Stanga (440Hz) -> Dreapta (554Hz) -> Ambele (659Hz)");
-        playTonePWM(440.0f, 300, 0);
-        vTaskDelay(pdMS_TO_TICKS(100));
-        playTonePWM(554.37f, 300, 1);
-        vTaskDelay(pdMS_TO_TICKS(100));
-        playTonePWM(659.25f, 400, 2);
+        playTonePWM(440.0f, 260, 0);
+        vTaskDelay(pdMS_TO_TICKS(90));
+        playTonePWM(554.37f, 260, 1);
+        vTaskDelay(pdMS_TO_TICKS(90));
+        playTonePWM(659.25f, 340, 2);
       } else if (job == TONE_NOTIFY) {
         playTonePWM(587.33f, 150, 2);
         vTaskDelay(pdMS_TO_TICKS(50));
@@ -450,7 +502,6 @@ void audioTask(void* pvParameters) {
       continue;
     }
 
-    // 3. Streaming live UDP (24 kHz stereo 16-bit PCM)
     uint32_t available = writePos - readPos;
     if (!playingUdp) {
       if (available >= START_THRESHOLD) {
@@ -482,16 +533,14 @@ void audioTask(void* pvParameters) {
     readPos += 4;
 
     int32_t amp = currentAmplitude();
-    int outL = clampPwmDuty(PWM_MID + (((int32_t)sL * amp) >> 15));
-    int outR = clampPwmDuty(PWM_MID + (((int32_t)sR * amp) >> 15));
-    ledcWrite(PIN_AUDIO_L, outL);
-    ledcWrite(PIN_AUDIO_R, outR);
+    ledcWrite(PIN_AUDIO_L, clampPwmDuty(PWM_MID + (((int32_t)sL * amp) >> 15)));
+    ledcWrite(PIN_AUDIO_R, clampPwmDuty(PWM_MID + (((int32_t)sR * amp) >> 15)));
 
     framesPlayed++;
     if ((framesPlayed & 1U) == 0) {
       uint32_t curAvail = writePos - readPos;
-      if (curAvail > 24576) startUs -= 1;      // >75% plin: accelerează ușor (~1.2%)
-      else if (curAvail < 3072) startUs += 1;  // <10% plin: încetinește ușor (~1.2%)
+      if (curAvail > 24576) startUs -= 1;
+      else if (curAvail < 3072) startUs += 1;
     }
 
     int64_t targetUs = startUs + ((int64_t)framesPlayed * 1000000LL) / SAMPLE_RATE;
@@ -507,9 +556,249 @@ void audioTask(void* pvParameters) {
   }
 }
 
-// --- PROCESARE COMANDĂ JSON (comună pentru MQTT și UDP 4445) ---
+// =========================================================================
+// SETUP MODE: BLE GATT (Web Bluetooth Android) + SoftAP (iPhone Fallback)
+// =========================================================================
+void scanNearbyWifiNetworks() {
+  WiFi.mode(WIFI_AP_STA);
+  int n = WiFi.scanNetworks(false, false);
+  JsonDocument arr;
+  JsonArray list = arr.to<JsonArray>();
+  int added = 0;
+
+  for (int i = 0; i < n && added < 8; i++) {
+    String s = WiFi.SSID(i);
+    if (s.isEmpty() || s.length() > 32) continue;
+    bool dup = false;
+    for (JsonVariant v : list) {
+      if (strcmp(v.as<const char*>(), s.c_str()) == 0) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup) {
+      list.add(s);
+      added++;
+    }
+  }
+  WiFi.scanDelete();
+  scannedNetworksJson = "";
+  serializeJson(arr, scannedNetworksJson);
+  Serial.printf("[SETUP] Rețele Wi-Fi găsite: %s\n", scannedNetworksJson.c_str());
+}
+
+bool applySetupJsonPayload(const String& jsonStr) {
+  JsonDocument doc;
+  if (deserializeJson(doc, jsonStr)) {
+    Serial.println("[SETUP] JSON invalid primit.");
+    return false;
+  }
+
+  String ssid  = doc["ssid"]       | "";
+  String pass  = doc["pass"]       | "";
+  String host  = doc["cloud_host"] | "";
+  uint16_t port = doc["cloud_port"] | (uint16_t)443;
+  bool tls      = doc["cloud_tls"].is<bool>() ? doc["cloud_tls"].as<bool>() : (port == 443);
+  String claim  = doc["claim_code"] | "";
+
+  ssid.trim();
+  host.trim();
+  claim.trim();
+  if (ssid.isEmpty()) {
+    Serial.println("[SETUP] Lipsește SSID Wi-Fi.");
+    return false;
+  }
+
+  saveConfigToNvs(ssid, pass, host, port, tls, claim);
+  Serial.printf("[SETUP] Salvat în NVS! SSID='%s' Cloud='%s:%u' (%s) Claim='%s'\n",
+                ssid.c_str(), host.c_str(), port, tls ? "wss" : "ws", claim.c_str());
+
+  if (bleStatChr) {
+    bleStatChr.setValue("SAVED_REBOOT");
+    bleStatChr.notify();
+  }
+  pendingTone = TONE_NOTIFY;
+  requestReboot = true;
+  return true;
+}
+
+String buildSoftApHtml() {
+  String options;
+  JsonDocument doc;
+  if (!deserializeJson(doc, scannedNetworksJson)) {
+    for (JsonVariant v : doc.as<JsonArray>()) {
+      String s = v.as<const char*>();
+      options += "<option value='" + s + "'>" + s + "</option>";
+    }
+  }
+
+  String html =
+      "<!DOCTYPE html><html lang='ro'><head><meta charset='UTF-8'>"
+      "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+      "<title>Configurare Cierra</title>"
+      "<style>body{margin:0;font-family:-apple-system,sans-serif;background:#090d16;color:#f3f6fc;padding:20px;}"
+      ".card{max-width:420px;margin:0 auto;background:#121826;border:1px solid #26314a;border-radius:18px;padding:18px;}"
+      "h2{margin:0 0 6px}p{color:#8b96b0;font-size:14px;margin:0 0 16px}"
+      "label{display:block;font-size:13px;color:#8b96b0;margin:10px 0 5px}"
+      "input,select{width:100%;box-sizing:border-box;padding:11px;border-radius:10px;border:1px solid #26314a;background:#090d16;color:#fff;font-size:15px}"
+      "button{margin-top:16px;width:100%;padding:13px;border:0;border-radius:12px;background:#38bdf8;color:#06101f;font-weight:700;font-size:16px}</style>"
+      "</head><body><div class='card'><h2>Configurare Boxă Cierra</h2>"
+      "<p>Conectează boxa la Wi-Fi-ul casei și la contul tău (fără UUID manual).</p>"
+      "<form method='POST' action='/save'>"
+      "<label>Rețea Wi-Fi (2.4 GHz)</label><select onchange=\"document.getElementById('ssid').value=this.value\">"
+      "<option value=''>-- Alege din listă sau scrie mai jos --</option>" + options + "</select>"
+      "<input id='ssid' name='ssid' placeholder='Numele rețelei Wi-Fi' required style='margin-top:8px'>"
+      "<label>Parolă Wi-Fi</label><input name='pass' type='password' placeholder='Parola Wi-Fi'>"
+      "<label>Server Dokploy (fără https://)</label><input name='host' placeholder='ex. cierra.domeniul-tau.ro' value='" + cfg.cloudHost + "'>"
+      "<label>Cod de asociere (6 cifre din aplicație)</label><input name='claim' placeholder='ex. 482917' maxlength='12'>"
+      "<button type='submit'>Salvează și Conectează</button></form></div></body></html>";
+  return html;
+}
+
+void startSetupMode() {
+  setupModeActive = true;
+  String bleName = String("Cierra-") + deviceShortId;
+  String apName  = String("Cierra-Setup-") + deviceShortId;
+
+  Serial.println("\n==========================================");
+  Serial.printf("[SETUP] INTRARE ÎN SETUP MODE!\n");
+  Serial.printf("[SETUP] Bluetooth (Android): %s\n", bleName.c_str());
+  Serial.printf("[SETUP] Wi-Fi Hotspot (iOS): %s -> http://192.168.4.1\n", apName.c_str());
+  Serial.println("==========================================\n");
+
+  // 1. Scanare rețele Wi-Fi 2.4 GHz înainte de a porni AP + BLE
+  scanNearbyWifiNetworks();
+
+  // 2. Pornire SoftAP + Captive Portal DNS (fallback universal pentru iPhone Safari)
+  WiFi.softAP(apName.c_str());
+  IPAddress apIp = WiFi.softAPIP();
+  setupDns.start(53, "*", apIp);
+
+  setupHttp.on("/", HTTP_GET, []() {
+    setupHttp.send(200, "text/html", buildSoftApHtml());
+  });
+  setupHttp.on("/save", HTTP_POST, []() {
+    String ssid  = setupHttp.arg("ssid");
+    String pass  = setupHttp.arg("pass");
+    String host  = setupHttp.arg("host");
+    String claim = setupHttp.arg("claim");
+    host.replace("https://", "");
+    host.replace("http://", "");
+    int slash = host.indexOf('/');
+    if (slash > 0) host = host.substring(0, slash);
+
+    JsonDocument doc;
+    doc["ssid"] = ssid;
+    doc["pass"] = pass;
+    doc["cloud_host"] = host;
+    doc["cloud_port"] = 443;
+    doc["cloud_tls"] = true;
+    doc["claim_code"] = claim;
+    String jsonStr;
+    serializeJson(doc, jsonStr);
+
+    if (applySetupJsonPayload(jsonStr)) {
+      setupHttp.send(200, "text/html",
+                     "<html><body style='font-family:sans-serif;background:#090d16;color:#34d399;text-align:center;padding:40px'>"
+                     "<h2>Salvat!</h2><p style='color:#f3f6fc'>Boxa Cierra repornește și se conectează automat la Wi-Fi și la contul tău.</p></body></html>");
+    } else {
+      setupHttp.send(400, "text/plain", "Date invalide (SSID obligatoriu).");
+    }
+  });
+  setupHttp.onNotFound([]() {
+    setupHttp.sendHeader("Location", "http://192.168.4.1/", true);
+    setupHttp.send(302, "text/plain", "");
+  });
+  setupHttp.begin();
+
+  // 3. Pornire BLE GATT Server (Arduino Core 4.0 BLE.h — Web Bluetooth nativ pe Android)
+  BTStatus st = BLE.begin(bleName);
+  if (st) {
+    BLE.setMTU(256);
+    BLEServer server = BLE.createServer();
+    server.onConnect([](BLEServer srv, const BLEConnInfo& conn) {
+      Serial.printf("[BLE] Telefon conectat: %s (MTU %d)\n", conn.getAddress().toString().c_str(), conn.getMTU());
+      bleRxAccum = "";
+    });
+    server.onDisconnect([](BLEServer srv, const BLEConnInfo& conn, uint8_t reason) {
+      Serial.printf("[BLE] Telefon deconectat (0x%02X), repornire advertising...\n", reason);
+      srv.startAdvertising();
+    });
+
+    BLEService svc = server.createService(CIERRA_BLE_SVC_UUID);
+
+    BLECharacteristic infoChr = svc.createCharacteristic(
+        CIERRA_BLE_INFO_UUID, BLEProperty::Read, BLEPermission::ReadOpen);
+    JsonDocument infoDoc;
+    infoDoc["uuid"] = deviceUuid;
+    infoDoc["name"] = bleName;
+    String infoJson;
+    serializeJson(infoDoc, infoJson);
+    infoChr.setValue(infoJson);
+
+    BLECharacteristic scanChr = svc.createCharacteristic(
+        CIERRA_BLE_SCAN_UUID, BLEProperty::Read, BLEPermission::ReadOpen);
+    scanChr.setValue(scannedNetworksJson);
+
+    bleStatChr = svc.createCharacteristic(
+        CIERRA_BLE_STAT_UUID, BLEProperty::Read | BLEProperty::Notify, BLEPermission::ReadOpen);
+    bleStatChr.setValue("READY");
+
+    BLECharacteristic cfgChr = svc.createCharacteristic(
+        CIERRA_BLE_CFG_UUID, BLEProperty::Write, BLEPermission::WriteOpen);
+    cfgChr.onWrite([](BLECharacteristic c, const BLEConnInfo& conn) {
+      String chunk = c.getStringValue();
+      if (chunk.isEmpty()) return;
+      if (chunk.startsWith("{") && chunk.endsWith("}")) {
+        pendingBlePayload = chunk;
+        pendingBleConfig = true;
+        return;
+      }
+      bleRxAccum += chunk;
+      int nl = bleRxAccum.indexOf('\n');
+      if (nl >= 0) {
+        pendingBlePayload = bleRxAccum.substring(0, nl);
+        bleRxAccum = "";
+        pendingBleConfig = true;
+      } else if (bleRxAccum.startsWith("{") && bleRxAccum.endsWith("}")) {
+        pendingBlePayload = bleRxAccum;
+        bleRxAccum = "";
+        pendingBleConfig = true;
+      } else if (bleRxAccum.length() > 512) {
+        bleRxAccum = "";
+      }
+    });
+
+    server.start();
+    BLEAdvertising adv = BLE.getAdvertising();
+    adv.setName(bleName);
+    adv.setScanResponse(true);
+    adv.addServiceUUID(CIERRA_BLE_SVC_UUID);
+    adv.start();
+    Serial.println("[BLE] GATT Server activ și vizibil pentru Web Bluetooth!");
+  } else {
+    Serial.printf("[BLE] Nu a pornit (%s) — rămâne activ SoftAP 192.168.4.1\n", st.toString());
+  }
+
+  pendingTone = TONE_NOTIFY;
+}
+
+// =========================================================================
+// MOD NORMAL: WI-FI + CLOUD WEBSOCKET + MQTT + UDP + UART C6
+// =========================================================================
 void handleJsonCommand(const JsonDocument& doc, JsonDocument* ackOut = nullptr) {
   const char* action = doc["action"] | "";
+  const char* msgType = doc["type"] | "";
+
+  // Confirmare asociere automată din Dokploy după claim_code
+  if (strcmp(msgType, "claimed") == 0) {
+    clearClaimCodeInNvs();
+    pendingTone = TONE_NOTIFY;
+    Serial.println("[CLOUD] Boxa a fost asociată automat în cont!");
+    return;
+  }
+
+  if (action[0] == '\0') return;
   Serial.printf("[CMD] Acțiune primită: %s\n", action);
 
   if (ackOut) {
@@ -537,9 +826,7 @@ void handleJsonCommand(const JsonDocument& doc, JsonDocument* ackOut = nullptr) 
     }
   } else if (strcmp(action, "register_device") == 0) {
     const char* dev = doc["device"] | "";
-    if (dev[0] != '\0') {
-      sendToC6("register", dev, 1);
-    }
+    if (dev[0] != '\0') sendToC6("register", dev, 1);
     if (ackOut) (*ackOut)["device"] = dev;
   } else if (strcmp(action, "play_wav") == 0) {
     const char* file = doc["file"] | "/test.wav";
@@ -552,6 +839,8 @@ void handleJsonCommand(const JsonDocument& doc, JsonDocument* ackOut = nullptr) 
     if (vol > 100) vol = 100;
     volumePercent = vol;
     if (ackOut) (*ackOut)["volume"] = vol;
+  } else if (strcmp(action, "setup_mode") == 0) {
+    requestFactoryReset = true;
   } else if (strcmp(action, "ping_c6") == 0) {
     sendToC6("ping", "c6", 1);
   } else if (strcmp(action, "ping") == 0) {
@@ -592,7 +881,7 @@ void ensureMqttConnection() {
   if (now - lastAttempt < 10000) return;
   lastAttempt = now;
 
-  String clientId = String("cierra-s3-") + String(deviceUuid).substring(24);
+  String clientId = String("cierra-s3-") + deviceShortId;
   if (mqtt.connect(clientId.c_str())) {
     Serial.println("[MQTT] Conectat!");
     mqtt.subscribe("cierra/cmd");
@@ -602,7 +891,6 @@ void ensureMqttConnection() {
   }
 }
 
-// --- CITIRE NON-BLOCANTĂ EVENIMENTE DE LA XIAO C6 PRIN UART ---
 void pollC6Uart() {
   static char lineBuf[256];
   static size_t linePos = 0;
@@ -619,22 +907,16 @@ void pollC6Uart() {
       JsonDocument doc;
       if (!deserializeJson(doc, lineBuf)) {
         const char* event = doc["event"] | "";
-        if (strcmp(event, "boot_ok") == 0 || strcmp(event, "pong") == 0) {
-          c6Online = true;
-        } else if (strcmp(event, "motion") == 0) {
-          pendingTone = TONE_ALERT;
-        }
-        if (mqtt.connected()) {
-          mqtt.publish("cierra/events", lineBuf);
-        }
+        if (strcmp(event, "boot_ok") == 0 || strcmp(event, "pong") == 0) c6Online = true;
+        else if (strcmp(event, "motion") == 0) pendingTone = TONE_ALERT;
+
+        if (mqtt.connected()) mqtt.publish("cierra/events", lineBuf);
         if (lastControllerIp != IPAddress(0, 0, 0, 0)) {
           udpCmd.beginPacket(lastControllerIp, lastControllerEventPort);
           udpCmd.write((const uint8_t*)lineBuf, strlen(lineBuf));
           udpCmd.endPacket();
         }
-        if (cloudWsConnected) {
-          wsSendText(lineBuf);
-        }
+        if (cloudWsConnected) wsSendText(lineBuf);
       }
     } else if (linePos < sizeof(lineBuf) - 1) {
       lineBuf[linePos++] = c;
@@ -666,16 +948,36 @@ void pollUdpAudio() {
       packetSize = udpAudio.parsePacket();
       continue;
     }
-
-    if (len > 0) {
-      enqueueAudioPcm(pkt, (size_t)len);
-    }
+    if (len > 0) enqueueAudioPcm(pkt, (size_t)len);
     packetSize = udpAudio.parsePacket();
   }
 }
 
+void pollUdpCommands() {
+  char buf[512];
+  int packetSize = udpCmd.parsePacket();
+  while (packetSize > 0) {
+    int len = udpCmd.read((uint8_t*)buf, sizeof(buf) - 1);
+    if (len > 0) {
+      buf[len] = '\0';
+      lastControllerIp = udpCmd.remoteIP();
+      JsonDocument doc;
+      if (!deserializeJson(doc, buf)) {
+        JsonDocument ack;
+        handleJsonCommand(doc, &ack);
+        char out[256];
+        size_t n = serializeJson(ack, out, sizeof(out));
+        udpCmd.beginPacket(udpCmd.remoteIP(), udpCmd.remotePort());
+        udpCmd.write((const uint8_t*)out, n);
+        udpCmd.endPacket();
+      }
+    }
+    packetSize = udpCmd.parsePacket();
+  }
+}
+
 void pollCloudWebSocket() {
-  if (!CLOUD_HOST || CLOUD_HOST[0] == '\0') return;
+  if (cfg.cloudHost.isEmpty()) return;
 
   static uint32_t lastReconnectMs = 0;
   static uint32_t lastPingMs = 0;
@@ -688,7 +990,7 @@ void pollCloudWebSocket() {
     if (millis() - lastReconnectMs < 5000) return;
     lastReconnectMs = millis();
 
-    if (CLOUD_TLS) {
+    if (cfg.cloudTls) {
       wsTlsClient.setInsecure();
       wsTlsClient.setTimeout(3);
       wsClient = &wsTlsClient;
@@ -697,22 +999,27 @@ void pollCloudWebSocket() {
       wsClient = &wsPlainClient;
     }
 
-    Serial.printf("[CLOUD] Conectare %s://%s:%u/ws/speaker/%s ...\n",
-                  CLOUD_TLS ? "wss" : "ws", CLOUD_HOST, CLOUD_PORT, deviceUuid);
-    if (!wsClient->connect(CLOUD_HOST, CLOUD_PORT)) {
+    String wsPath = String("/ws/speaker/") + deviceUuid;
+    if (!cfg.claimCode.isEmpty()) {
+      wsPath += "?claim=" + cfg.claimCode;
+    }
+
+    Serial.printf("[CLOUD] Conectare %s://%s:%u%s ...\n",
+                  cfg.cloudTls ? "wss" : "ws", cfg.cloudHost.c_str(), cfg.cloudPort, wsPath.c_str());
+    if (!wsClient->connect(cfg.cloudHost.c_str(), cfg.cloudPort)) {
       Serial.println("[CLOUD] Conexiune TCP eșuată.");
       return;
     }
 
-    char req[384];
+    char req[448];
     snprintf(req, sizeof(req),
-             "GET /ws/speaker/%s HTTP/1.1\r\n"
+             "GET %s HTTP/1.1\r\n"
              "Host: %s\r\n"
              "Upgrade: websocket\r\n"
              "Connection: Upgrade\r\n"
              "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
              "Sec-WebSocket-Version: 13\r\n\r\n",
-             deviceUuid, CLOUD_HOST);
+             wsPath.c_str(), cfg.cloudHost.c_str());
     wsClient->write((const uint8_t*)req, strlen(req));
 
     String respHeaders;
@@ -742,26 +1049,22 @@ void pollCloudWebSocket() {
     hello["ip"] = WiFi.localIP().toString();
     hello["volume"] = (int)volumePercent;
     hello["c6_online"] = c6Online;
-    char out[256];
+    if (!cfg.claimCode.isEmpty()) hello["claim_code"] = cfg.claimCode;
+    char out[320];
     serializeJson(hello, out, sizeof(out));
     wsSendText(out);
     return;
   }
 
-  // Keepalive ping la 20s pentru Traefik/Dokploy
   if (millis() - lastPingMs >= 20000) {
     lastPingMs = millis();
     wsSendFrame(0x09, nullptr, 0);
   }
 
-  // Citire frame-uri primite de la serverul Dokploy (binary = PCM audio, text = comenzi JSON)
   static uint8_t wsBuf[1536];
   while (wsClient->available() >= 2) {
     uint8_t hdr[2];
-    if (!wsReadExact(hdr, 2, 100)) {
-      wsDisconnect();
-      return;
-    }
+    if (!wsReadExact(hdr, 2, 100)) { wsDisconnect(); return; }
     uint8_t opcode = hdr[0] & 0x0F;
     bool masked = (hdr[1] & 0x80) != 0;
     size_t payLen = hdr[1] & 0x7F;
@@ -776,13 +1079,9 @@ void pollCloudWebSocket() {
     }
 
     uint8_t maskKey[4] = {0, 0, 0, 0};
-    if (masked && !wsReadExact(maskKey, 4, 100)) {
-      wsDisconnect();
-      return;
-    }
+    if (masked && !wsReadExact(maskKey, 4, 100)) { wsDisconnect(); return; }
 
     if (payLen > sizeof(wsBuf) - 1) {
-      // Sare peste frame-uri prea mari fără să rupă sincronizarea
       size_t rem = payLen;
       while (rem > 0) {
         size_t chunk = (rem < sizeof(wsBuf)) ? rem : sizeof(wsBuf);
@@ -792,30 +1091,27 @@ void pollCloudWebSocket() {
       continue;
     }
 
-    if (payLen > 0 && !wsReadExact(wsBuf, payLen, 250)) {
-      wsDisconnect();
-      return;
-    }
+    if (payLen > 0 && !wsReadExact(wsBuf, payLen, 250)) { wsDisconnect(); return; }
     if (masked) {
       for (size_t i = 0; i < payLen; i++) wsBuf[i] ^= maskKey[i & 3U];
     }
 
     if (opcode == 0x02) {
-      // Binary frame: 24 kHz stereo 16-bit PCM (YouTube Music / Groq TTS)
       enqueueAudioPcm(wsBuf, payLen);
     } else if (opcode == 0x01) {
-      // Text frame: comandă JSON
       wsBuf[payLen] = '\0';
       JsonDocument doc;
       if (!deserializeJson(doc, (const char*)wsBuf)) {
         JsonDocument ack;
         handleJsonCommand(doc, &ack);
-        char out[256];
-        serializeJson(ack, out, sizeof(out));
-        wsSendText(out);
+        if (!ack.isNull()) {
+          char out[256];
+          serializeJson(ack, out, sizeof(out));
+          wsSendText(out);
+        }
       }
     } else if (opcode == 0x09) {
-      wsSendFrame(0x0A, wsBuf, payLen); // Pong
+      wsSendFrame(0x0A, wsBuf, payLen);
     } else if (opcode == 0x08) {
       wsDisconnect();
       return;
@@ -823,42 +1119,21 @@ void pollCloudWebSocket() {
   }
 }
 
-void pollUdpCommands() {
-  char buf[512];
-  int packetSize = udpCmd.parsePacket();
-  while (packetSize > 0) {
-    int len = udpCmd.read((uint8_t*)buf, sizeof(buf) - 1);
-    if (len > 0) {
-      buf[len] = '\0';
-      lastControllerIp = udpCmd.remoteIP();
-      JsonDocument doc;
-      if (!deserializeJson(doc, buf)) {
-        JsonDocument ack;
-        handleJsonCommand(doc, &ack);
-        char out[256];
-        size_t n = serializeJson(ack, out, sizeof(out));
-        udpCmd.beginPacket(udpCmd.remoteIP(), udpCmd.remotePort());
-        udpCmd.write((const uint8_t*)out, n);
-        udpCmd.endPacket();
-      }
-    }
-    packetSize = udpCmd.parsePacket();
-  }
-}
-
-// --- CORE 0: TASK REȚEA (Wi-Fi + MQTT + UDP Audio/Cmd + UART C6) ---
+// --- CORE 0: TASK REȚEA NORMAL (Wi-Fi + Cloud WSS + MQTT + UDP + UART C6) ---
 void netTask(void* pvParameters) {
   WiFi.mode(WIFI_STA);
-  WiFi.setSleep(false);              // Elimină ticăitul de modem-sleep
-  WiFi.setTxPower(WIFI_POWER_11dBm); // Reduce vârfurile de curent pe linia de 5V
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  WiFi.setSleep(false);
+  WiFi.setTxPower(WIFI_POWER_11dBm);
+  WiFi.begin(cfg.wifiSsid.c_str(), cfg.wifiPass.c_str());
 
   mqtt.setServer(MQTT_BROKER, MQTT_PORT);
   mqtt.setCallback(onMqttMessage);
 
   bool netStarted = false;
+  bool everConnected = false;
+  uint32_t connectStartMs = millis();
   uint32_t lastWifiDot = 0;
-  Serial.print("[WIFI] Conectare");
+  Serial.printf("[WIFI] Conectare la '%s'", cfg.wifiSsid.c_str());
 
   for (;;) {
     pollC6Uart();
@@ -866,6 +1141,7 @@ void netTask(void* pvParameters) {
     if (WiFi.status() == WL_CONNECTED) {
       if (!netStarted) {
         netStarted = true;
+        everConnected = true;
         Serial.printf("\n[WIFI] Conectat! IP=%s | UDP Audio=%u | UDP Cmd=%u\n",
                       WiFi.localIP().toString().c_str(), UDP_AUDIO_PORT, UDP_CMD_PORT);
         Serial.printf("[CIERRA] Device UUID: %s\n", deviceUuid);
@@ -883,6 +1159,12 @@ void netTask(void* pvParameters) {
         wsDisconnect();
         Serial.println("[WIFI] Deconectat, reconectare...");
       }
+      if (!everConnected && (millis() - connectStartMs >= WIFI_FAIL_SETUP_MS)) {
+        Serial.println("\n[WIFI] Conectare eșuată după 25s -> trecere automată în Setup Mode (BLE + SoftAP)!");
+        requestFactoryReset = true;
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        continue;
+      }
       if (millis() - lastWifiDot >= 500) {
         lastWifiDot = millis();
         Serial.print(".");
@@ -895,20 +1177,18 @@ void netTask(void* pvParameters) {
 
 void printStatus() {
   uint32_t bufBytes = writePos - readPos;
-  Serial.printf("[STATUS] uuid=%s ip=%s cloud=%d pwm=%luHz vol=%ld%% c6=%d mqtt=%d psram=%luKB lfs=%d udpPkts=%lu drop=%lu buf=%lu underrun=%lu\n",
+  Serial.printf("[STATUS] mode=%s uuid=%s ssid=%s cloudHost=%s cloud=%d ip=%s pwm=%luHz vol=%ld%% c6=%d udpPkts=%lu buf=%lu\n",
+                setupModeActive ? "SETUP_BLE_AP" : "NORMAL",
                 deviceUuid,
-                WiFi.localIP().toString().c_str(),
+                cfg.wifiSsid.c_str(),
+                cfg.cloudHost.c_str(),
                 cloudWsConnected,
+                WiFi.localIP().toString().c_str(),
                 (unsigned long)pwmActualFreq,
                 (long)volumePercent,
                 c6Online,
-                mqtt.connected(),
-                (unsigned long)(ESP.getPsramSize() / 1024),
-                littleFsReady,
                 (unsigned long)udpPacketsRx,
-                (unsigned long)udpBytesDrop,
-                (unsigned long)bufBytes,
-                (unsigned long)audioUnderruns);
+                (unsigned long)bufBytes);
 }
 
 void pollUsbSerial() {
@@ -916,18 +1196,15 @@ void pollUsbSerial() {
     char c = (char)Serial.read();
     if (c == '\r' || c == '\n' || c == ' ') continue;
 
-    if (c == 't' || c == 'T') {
-      pendingTone = TONE_STARTUP_TEST;
-    } else if (c == 'n' || c == 'N') {
-      pendingTone = TONE_NOTIFY;
-    } else if (c == 'a' || c == 'A') {
-      pendingTone = TONE_ALERT;
-    } else if (c == 'w' || c == 'W') {
+    if (c == 't' || c == 'T') pendingTone = TONE_STARTUP_TEST;
+    else if (c == 'n' || c == 'N') pendingTone = TONE_NOTIFY;
+    else if (c == 'a' || c == 'A') pendingTone = TONE_ALERT;
+    else if (c == 'w' || c == 'W') {
       strncpy(pendingWavPath, "/test.wav", sizeof(pendingWavPath) - 1);
       pendingWavFlag = true;
-    } else if (c == 'p' || c == 'P') {
-      sendToC6("ping", "c6", 1);
-    } else if (c == '+') {
+    } else if (c == 'p' || c == 'P') sendToC6("ping", "c6", 1);
+    else if (c == 'r' || c == 'R') requestFactoryReset = true;
+    else if (c == '+') {
       int32_t next = volumePercent + 10;
       if (next > 100) next = 100;
       volumePercent = next;
@@ -937,11 +1214,23 @@ void pollUsbSerial() {
       if (next < 0) next = 0;
       volumePercent = next;
       Serial.printf("[AUDIO] Volum: %ld%%\n", (long)volumePercent);
-    } else if (c == 's' || c == 'S') {
-      printStatus();
-    } else if (c == 'h' || c == '?') {
-      Serial.println("[CIERRA] Serial: t=test L/R, n=notify, a=alert, w=wav(/test.wav), p=ping C6, +/-=volum, s=status+UUID");
+    } else if (c == 's' || c == 'S') printStatus();
+    else if (c == 'h' || c == '?') {
+      Serial.println("[CIERRA] Serial: t=test, n=notify, a=alert, w=wav, p=ping C6, r=reset Setup Mode, +/-=volum, s=status");
     }
+  }
+}
+
+void pollSetupButton() {
+  static uint32_t pressedSince = 0;
+  if (digitalRead(PIN_SETUP_BTN) == LOW) {
+    if (pressedSince == 0) pressedSince = millis();
+    else if (millis() - pressedSince >= 3000) {
+      pressedSince = 0;
+      requestFactoryReset = true;
+    }
+  } else {
+    pressedSince = 0;
   }
 }
 
@@ -949,30 +1238,55 @@ void setup() {
   Serial.begin(115200);
   delay(800);
 
+  pinMode(PIN_SETUP_BTN, INPUT_PULLUP);
   initDeviceUuid();
+  loadConfigFromNvs();
+
   Serial.println("\n=== Cierra XIAO ESP32-S3 Smart Speaker Boot ===");
-  Serial.printf("[CIERRA] Device UUID: %s\n", deviceUuid);
-  Serial.printf("[MEM] PSRAM total: %lu KB | Free: %lu KB\n",
-                (unsigned long)(ESP.getPsramSize() / 1024),
-                (unsigned long)(ESP.getFreePsram() / 1024));
-  Serial.println("[CIERRA] Serial: t=test L/R, n=notify, a=alert, w=wav(/test.wav), p=ping C6, +/-=volum, s=status+UUID");
+  Serial.printf("[CIERRA] Device UUID: %s | BLE Name: Cierra-%s\n", deviceUuid, deviceShortId);
+  Serial.println("[CIERRA] Ține butonul BOOT (GPIO0) 3s sau apasă 'r' în Serial pentru Setup Mode (BLE + Wi-Fi).");
 
-  // 1. Montare LittleFS pentru redare fișiere .wav locale
   littleFsReady = LittleFS.begin(true);
-  Serial.printf("[LittleFS] %s\n", littleFsReady ? "Montat OK" : "Eroare montare");
-
-  // 2. Pornire UART către XIAO ESP32-C6 (D6 TX / D7 RX)
   C6Serial.begin(115200, SERIAL_8N1, PIN_UART_RX, PIN_UART_TX);
   sendToC6("ping", "c6", 1);
 
-  // 3. Task Audio izolat pe Core 1
+  // Task Audio dedicat pe Core 1 (activ în ambele moduri)
   xTaskCreatePinnedToCore(audioTask, "AudioPWM", 6144, nullptr, tskIDLE_PRIORITY, nullptr, 1);
 
-  // 4. Task Rețea (Wi-Fi + Cloud WSS + MQTT + UDP + UART C6) izolat pe Core 0
-  xTaskCreatePinnedToCore(netTask, "NetBridge", 10240, nullptr, 2, nullptr, 0);
+  if (cfg.wifiSsid.isEmpty()) {
+    startSetupMode();
+  } else {
+    // Mod normal: BLE NU este pornit deloc -> 100% RAM și radio 2.4 GHz pentru Wi-Fi + Audio
+    xTaskCreatePinnedToCore(netTask, "NetBridge", 10240, nullptr, 2, nullptr, 0);
+  }
 }
 
 void loop() {
   pollUsbSerial();
-  vTaskDelay(pdMS_TO_TICKS(25));
+  pollSetupButton();
+
+  if (requestFactoryReset) {
+    requestFactoryReset = false;
+    clearWifiAndEnterSetup();
+  }
+
+  if (setupModeActive) {
+    setupDns.processNextRequest();
+    setupHttp.handleClient();
+    pollC6Uart();
+    if (pendingBleConfig) {
+      pendingBleConfig = false;
+      String payload = pendingBlePayload;
+      pendingBlePayload = "";
+      applySetupJsonPayload(payload);
+    }
+  }
+
+  if (requestReboot) {
+    requestReboot = false;
+    delay(550);
+    ESP.restart();
+  }
+
+  vTaskDelay(pdMS_TO_TICKS(15));
 }

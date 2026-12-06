@@ -136,7 +136,7 @@ function renderSpeaker() {
   dot.classList.toggle("online", isOnline);
 
   if (!sp) {
-    $("topbar-sub").textContent = "Nicio boxă conectată (adaugă UUID)";
+    $("topbar-sub").textContent = "Nicio boxă conectată — configurează din Boxă";
     $("linked-speaker-card").classList.add("hidden");
     return;
   }
@@ -577,6 +577,251 @@ $("sp-unlink-btn").addEventListener("click", async () => {
     showToast("Boxă deconectată.");
   } catch (err) {
     showToast(err.message, true);
+  }
+});
+
+$("sp-setup-mode-btn").addEventListener("click", async () => {
+  if (!state.speaker || !confirm("Trimiți boxa în Setup Mode (Bluetooth + Wi-Fi) pentru reconfigurare?")) return;
+  try {
+    await api(`/api/speakers/${state.speaker.id}/setup_mode`, { method: "POST" });
+    showToast("Boxa intră în Setup Mode — deschid configuratorul.");
+    openSetupWizard();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
+
+// --- ZERO-UUID SETUP WIZARD (WEB BLUETOOTH + SOFTAP FALLBACK) ---
+const CIERRA_BLE_SVC_UUID  = "c1e44a00-0001-4000-8000-00805f9b34fb";
+const CIERRA_BLE_INFO_UUID = "c1e44a00-0002-4000-8000-00805f9b34fb";
+const CIERRA_BLE_SCAN_UUID = "c1e44a00-0003-4000-8000-00805f9b34fb";
+const CIERRA_BLE_CFG_UUID  = "c1e44a00-0004-4000-8000-00805f9b34fb";
+
+const wiz = {
+  bleDevice: null,
+  bleCfgChr: null,
+  claimCode: "",
+  pollTimer: null,
+};
+
+function stopWizardPoll() {
+  if (wiz.pollTimer) {
+    clearInterval(wiz.pollTimer);
+    wiz.pollTimer = null;
+  }
+}
+
+function closeSetupWizard() {
+  stopWizardPoll();
+  if (wiz.bleDevice && wiz.bleDevice.gatt && wiz.bleDevice.gatt.connected) {
+    try { wiz.bleDevice.gatt.disconnect(); } catch {}
+  }
+  wiz.bleDevice = null;
+  wiz.bleCfgChr = null;
+  $("setup-wizard-modal").classList.add("hidden");
+}
+
+function setWizardMode(mode) {
+  const isBle = mode === "ble";
+  $("wiz-mode-ble").classList.toggle("active", isBle);
+  $("wiz-mode-ap").classList.toggle("active", !isBle);
+  $("wiz-ble-pane").classList.toggle("hidden", !isBle);
+  $("wiz-ap-pane").classList.toggle("hidden", isBle);
+  $("wiz-waiting").classList.add("hidden");
+
+  if (!isBle) {
+    prepareHotspotClaim();
+  } else {
+    stopWizardPoll();
+    const hasBle = Boolean(navigator.bluetooth);
+    $("wiz-ble-note").textContent = hasBle
+      ? "Web Bluetooth detectat (Chrome/Android) — asocierea se face automat."
+      : "Browserul tău (ex. Safari pe iPhone) nu suportă Web Bluetooth. Folosește tab-ul Hotspot Wi-Fi de sus.";
+  }
+}
+
+async function startClaimPolling(code) {
+  stopWizardPoll();
+  wiz.claimCode = code;
+  wiz.pollTimer = setInterval(async () => {
+    try {
+      const st = await api(`/api/setup/claim/${encodeURIComponent(code)}`);
+      if (st.claimed && st.speaker) {
+        stopWizardPoll();
+        state.speaker = st.speaker;
+        state.speakerOnline = true;
+        renderSpeaker();
+        $("wiz-ble-pane").classList.add("hidden");
+        $("wiz-ap-pane").classList.add("hidden");
+        $("wiz-waiting").classList.remove("hidden");
+        $("wiz-spinner").classList.add("done");
+        $("wiz-wait-title").textContent = "Boxa Cierra este conectată!";
+        $("wiz-wait-sub").textContent = `Asociată automat ca „${st.speaker.name}” în contul tău.`;
+        $("wiz-done-btn").classList.remove("hidden");
+        showToast("Boxa Cierra a fost configurată și asociată!");
+      } else if (st.expired) {
+        stopWizardPoll();
+        showToast("Codul de asociere a expirat. Încearcă din nou.", true);
+      }
+    } catch {}
+  }, 1500);
+}
+
+async function prepareHotspotClaim() {
+  const host = window.location.hostname;
+  $("wiz-host-label").textContent = host;
+  $("wiz-ap-code").textContent = "...";
+  try {
+    const res = await api("/api/setup/claim", {
+      method: "POST",
+      body: JSON.stringify({ speaker_name: $("wiz-ap-name").value.trim() || "Boxa Cierra" }),
+    });
+    $("wiz-ap-code").textContent = res.code;
+    startClaimPolling(res.code);
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+function openSetupWizard() {
+  stopWizardPoll();
+  $("wiz-ble-step1").classList.remove("hidden");
+  $("wiz-ble-step2").classList.add("hidden");
+  $("wiz-waiting").classList.add("hidden");
+  $("wiz-spinner").classList.remove("done");
+  $("wiz-done-btn").classList.add("hidden");
+  $("setup-wizard-modal").classList.remove("hidden");
+  setWizardMode(navigator.bluetooth ? "ble" : "ap");
+}
+
+$("open-setup-wizard").addEventListener("click", openSetupWizard);
+$("close-setup-wizard").addEventListener("click", closeSetupWizard);
+$("wiz-done-btn").addEventListener("click", () => {
+  closeSetupWizard();
+  switchTab("chat");
+});
+$("wiz-mode-ble").addEventListener("click", () => setWizardMode("ble"));
+$("wiz-mode-ap").addEventListener("click", () => setWizardMode("ap"));
+
+$("wiz-copy-code").addEventListener("click", () => {
+  if (wiz.claimCode && navigator.clipboard) {
+    navigator.clipboard.writeText(wiz.claimCode);
+    showToast("Cod copiat!");
+  }
+});
+$("wiz-copy-host").addEventListener("click", () => {
+  if (navigator.clipboard) {
+    navigator.clipboard.writeText(window.location.hostname);
+    showToast("Server copiat!");
+  }
+});
+
+$("wiz-wifi-select").addEventListener("change", (e) => {
+  if (e.target.value) $("wiz-wifi-ssid").value = e.target.value;
+});
+
+$("wiz-ble-scan").addEventListener("click", async () => {
+  if (!navigator.bluetooth) {
+    showToast("Acest browser nu suportă Web Bluetooth — folosește tab-ul Hotspot Wi-Fi.", true);
+    setWizardMode("ap");
+    return;
+  }
+  try {
+    const device = await navigator.bluetooth.requestDevice({
+      filters: [{ services: [CIERRA_BLE_SVC_UUID] }, { namePrefix: "Cierra-" }],
+      optionalServices: [CIERRA_BLE_SVC_UUID],
+    });
+    wiz.bleDevice = device;
+    showToast(`Conectare Bluetooth la ${device.name || "Cierra"}...`);
+
+    const server = await device.gatt.connect();
+    const service = await server.getPrimaryService(CIERRA_BLE_SVC_UUID);
+    const infoChr = await service.getCharacteristic(CIERRA_BLE_INFO_UUID);
+    const scanChr = await service.getCharacteristic(CIERRA_BLE_SCAN_UUID);
+    wiz.bleCfgChr = await service.getCharacteristic(CIERRA_BLE_CFG_UUID);
+
+    const dec = new TextDecoder();
+    let bleName = device.name || "Cierra";
+    try {
+      const infoRaw = dec.decode(await infoChr.readValue());
+      const info = JSON.parse(infoRaw);
+      if (info.name) bleName = info.name;
+    } catch {}
+
+    // Populează rețelele Wi-Fi scanate de ESP32-S3
+    const sel = $("wiz-wifi-select");
+    sel.innerHTML = `<option value="">-- Alege rețeaua Wi-Fi găsită --</option>`;
+    try {
+      const scanRaw = dec.decode(await scanChr.readValue());
+      const ssids = JSON.parse(scanRaw);
+      if (Array.isArray(ssids) && ssids.length) {
+        for (const s of ssids) {
+          const opt = document.createElement("option");
+          opt.value = s;
+          opt.textContent = s;
+          sel.appendChild(opt);
+        }
+        sel.classList.remove("hidden");
+        $("wiz-wifi-ssid").value = ssids[0];
+      } else {
+        sel.classList.add("hidden");
+      }
+    } catch {
+      sel.classList.add("hidden");
+    }
+
+    $("wiz-ble-found").textContent = `Boxă conectată prin Bluetooth: ${bleName}`;
+    $("wiz-ble-step1").classList.add("hidden");
+    $("wiz-ble-step2").classList.remove("hidden");
+  } catch (err) {
+    if (err.name !== "NotFoundError") {
+      showToast(`Bluetooth: ${err.message}`, true);
+    }
+  }
+});
+
+$("wiz-ble-step2").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (!wiz.bleCfgChr) {
+    showToast("Conexiunea Bluetooth s-a întrerupt. Scanează din nou.", true);
+    return;
+  }
+  const speakerName = $("wiz-speaker-name").value.trim() || "Boxa Cierra";
+  const ssid = $("wiz-wifi-ssid").value.trim();
+  const pass = $("wiz-wifi-pass").value;
+  if (!ssid) return;
+
+  try {
+    const claimRes = await api("/api/setup/claim", {
+      method: "POST",
+      body: JSON.stringify({ speaker_name: speakerName }),
+    });
+    const isHttps = window.location.protocol === "https:";
+    const cloudPort = window.location.port ? Number(window.location.port) : (isHttps ? 443 : 80);
+
+    const payloadObj = {
+      ssid,
+      pass,
+      cloud_host: window.location.hostname,
+      cloud_port: cloudPort,
+      cloud_tls: isHttps,
+      claim_code: claimRes.code,
+    };
+    const encoded = new TextEncoder().encode(JSON.stringify(payloadObj) + "\n");
+
+    // Trimite în bucăți de 20 bytes pentru compatibilitate garantată cu orice telefon/MTU
+    for (let off = 0; off < encoded.length; off += 20) {
+      const chunk = encoded.slice(off, off + 20);
+      await wiz.bleCfgChr.writeValue(chunk);
+    }
+
+    $("wiz-ble-pane").classList.add("hidden");
+    $("wiz-waiting").classList.remove("hidden");
+    $("wiz-wait-title").textContent = "Se conectează boxa la Wi-Fi...";
+    $("wiz-wait-sub").textContent = `Datele au fost trimise spre boxă. Aștept conectarea automată (cod ${claimRes.code})...`;
+    startClaimPolling(claimRes.code);
+  } catch (err) {
+    showToast(`Eroare trimitere BLE: ${err.message}`, true);
   }
 });
 

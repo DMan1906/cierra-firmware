@@ -57,6 +57,10 @@ class AuthRequest(BaseModel):
     password: str = Field(min_length=4, max_length=128)
 
 
+class ClaimCreateRequest(BaseModel):
+    speaker_name: str = "Boxa Cierra"
+
+
 class LinkSpeakerRequest(BaseModel):
     uuid: str = Field(min_length=8, max_length=64)
     name: str = "Boxa Cierra"
@@ -119,7 +123,7 @@ def api_health():
 
 
 @app.websocket("/ws/speaker/{speaker_uuid}")
-async def ws_speaker_tunnel(websocket: WebSocket, speaker_uuid: str):
+async def ws_speaker_tunnel(websocket: WebSocket, speaker_uuid: str, claim: str = Query(default="")):
     """Persistent outbound WebSocket tunnel initiated by XIAO ESP32-S3 (works through NAT / Dokploy HTTPS)."""
     await websocket.accept()
     clean_uuid = speaker_uuid.strip().lower()
@@ -127,8 +131,19 @@ async def ws_speaker_tunnel(websocket: WebSocket, speaker_uuid: str):
     client_ip = websocket.client.host if websocket.client else ""
     cierra_bridge.ws_hub.register(clean_uuid, websocket, loop, ip=client_ip)
 
-    # Refresh DB last_seen & sync user's accessory devices if this UUID is already linked
-    sp = database.find_speaker_by_uuid(clean_uuid)
+    async def _try_claim(code_str: str, ip_val: str = "", vol_val: int | None = None) -> dict[str, Any] | None:
+        if not code_str:
+            return None
+        claimed = database.consume_claim_code(code_str, clean_uuid, ip=ip_val or client_ip, volume=vol_val)
+        if not claimed:
+            return None
+        try:
+            await websocket.send_text(json.dumps({"type": "claimed", "ok": True}, separators=(",", ":")))
+        except Exception:
+            pass
+        return claimed["speaker"]
+
+    sp = await _try_claim(claim, ip_val=client_ip) if claim else database.find_speaker_by_uuid(clean_uuid)
     if sp:
         database.update_speaker_runtime(sp["id"], last_seen=time.time())
         for dev in database.list_devices(sp["user_id"]):
@@ -148,17 +163,31 @@ async def ws_speaker_tunnel(websocket: WebSocket, speaker_uuid: str):
                 continue
 
             if msg.get("type") == "hello":
+                hello_ip = msg.get("ip") or client_ip
+                hello_vol = msg.get("volume")
                 cierra_bridge.ws_hub.update_meta(
                     clean_uuid,
-                    ip=msg.get("ip") or client_ip,
-                    volume=msg.get("volume"),
+                    ip=hello_ip,
+                    volume=hello_vol,
                     c6_online=msg.get("c6_online"),
                 )
+                hello_claim = str(msg.get("claim_code") or "").strip()
+                if hello_claim:
+                    claimed_sp = await _try_claim(hello_claim, ip_val=hello_ip, vol_val=hello_vol)
+                    if claimed_sp:
+                        sp = claimed_sp
+                        for dev in database.list_devices(sp["user_id"]):
+                            try:
+                                await websocket.send_text(
+                                    json.dumps({"action": "register_device", "device": dev["slug"]}, separators=(",", ":"))
+                                )
+                            except Exception:
+                                break
                 if sp:
                     database.update_speaker_runtime(
                         sp["id"],
-                        ip=msg.get("ip") or sp["ip"] or "cloud-ws",
-                        volume=msg.get("volume"),
+                        ip=hello_ip or sp["ip"] or "cloud-ws",
+                        volume=hello_vol,
                         last_seen=time.time(),
                     )
             elif "ok" in msg:
@@ -171,6 +200,20 @@ async def ws_speaker_tunnel(websocket: WebSocket, speaker_uuid: str):
         pass
     finally:
         cierra_bridge.ws_hub.unregister(clean_uuid, websocket)
+
+
+# --- ZERO-UUID SETUP CLAIM ENDPOINTS ---
+@app.post("/api/setup/claim")
+def api_create_claim(body: ClaimCreateRequest, user: dict[str, Any] = Depends(require_user)):
+    return database.create_claim_code(user["id"], speaker_name=body.speaker_name)
+
+
+@app.get("/api/setup/claim/{code}")
+def api_claim_status(code: str, user: dict[str, Any] = Depends(require_user)):
+    status = database.get_claim_status(user["id"], code)
+    if status.get("speaker"):
+        status["speaker"]["cloud_connected"] = cierra_bridge.ws_hub.is_connected(status["speaker"]["uuid"])
+    return status
 
 
 # --- AUTH ROUTES ---
@@ -323,6 +366,15 @@ def api_speaker_tone(speaker_id: int, body: ToneRequest, user: dict[str, Any] = 
         raise HTTPException(status_code=404, detail="Boxa nu a fost găsită.")
     cmd = cierra_bridge.send_speaker_command(speaker, {"action": body.tone}, wait_ack=True)
     return {"ok": True, "sent": cmd["sent"], "ack": cmd.get("ack")}
+
+
+@app.post("/api/speakers/{speaker_id}/setup_mode")
+def api_speaker_setup_mode(speaker_id: int, user: dict[str, Any] = Depends(require_user)):
+    speaker = database.get_speaker(user["id"], speaker_id)
+    if not speaker:
+        raise HTTPException(status_code=404, detail="Boxa nu a fost găsită.")
+    cmd = cierra_bridge.send_speaker_command(speaker, {"action": "setup_mode"}, wait_ack=False)
+    return {"ok": True, "sent": cmd["sent"]}
 
 
 # --- ACCESSORY DEVICES (XIAO ESP32-C6 NODES) ---
