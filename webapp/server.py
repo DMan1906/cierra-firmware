@@ -1,0 +1,558 @@
+"""Cierra Smart Speaker Mobile-First WebApp & FastAPI Backend."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+BASE_DIR = Path(__file__).resolve().parent
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
+load_dotenv(BASE_DIR / ".env")
+
+import cierra_bridge  # noqa: E402
+import database  # noqa: E402
+import groq_service  # noqa: E402
+import music_service  # noqa: E402
+import tts_service  # noqa: E402
+
+database.init_db()
+
+app = FastAPI(title="Cierra Smart Speaker API", version="1.0.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# --- AUTH DEPENDENCY ---
+def require_user(authorization: str = Header(default="")) -> dict[str, Any]:
+    token = ""
+    if authorization.lower().startswith("bearer "):
+        token = authorization[7:].strip()
+    user = database.get_user_by_token(token)
+    if not user:
+        raise HTTPException(status_code=401, detail="Neautentificat. Te rugăm să te conectezi.")
+    user["token"] = token
+    return user
+
+
+# --- REQUEST MODELS ---
+class AuthRequest(BaseModel):
+    username: str = Field(min_length=3, max_length=64)
+    password: str = Field(min_length=4, max_length=128)
+
+
+class LinkSpeakerRequest(BaseModel):
+    uuid: str = Field(min_length=8, max_length=64)
+    name: str = "Boxa Cierra"
+    ip: str = ""
+    audio_port: int = 4444
+    cmd_port: int = 4445
+
+
+class VolumeRequest(BaseModel):
+    volume: int = Field(ge=0, le=100)
+
+
+class ToneRequest(BaseModel):
+    tone: str = Field(pattern="^(test_audio|notify|alert)$")
+
+
+class CreateDeviceRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=48)
+    device_type: str = "lamp"
+    slug: str | None = None
+    mac_address: str = ""
+
+
+class UpdateDeviceRequest(BaseModel):
+    name: str | None = None
+    device_type: str | None = None
+
+
+class ToggleDeviceRequest(BaseModel):
+    state: int | None = None
+
+
+class PlayMusicRequest(BaseModel):
+    video_id: str
+    title: str = ""
+    artist: str = ""
+    duration: str = ""
+    thumbnail: str = ""
+
+
+class ChatSendRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=1000)
+
+
+class SettingsUpdateRequest(BaseModel):
+    groq_api_key: str | None = None
+    groq_model: str | None = None
+    tts_voice: str | None = None
+    tts_enabled: bool | None = None
+
+
+# --- HEALTH & CLOUD WEBSOCKET BRIDGE (DOKPLOY) ---
+@app.get("/health")
+@app.get("/api/health")
+def api_health():
+    return {
+        "status": "ok",
+        "cloud_speakers_online": len(cierra_bridge.ws_hub.list_connected()),
+    }
+
+
+@app.websocket("/ws/speaker/{speaker_uuid}")
+async def ws_speaker_tunnel(websocket: WebSocket, speaker_uuid: str):
+    """Persistent outbound WebSocket tunnel initiated by XIAO ESP32-S3 (works through NAT / Dokploy HTTPS)."""
+    await websocket.accept()
+    clean_uuid = speaker_uuid.strip().lower()
+    loop = asyncio.get_running_loop()
+    client_ip = websocket.client.host if websocket.client else ""
+    cierra_bridge.ws_hub.register(clean_uuid, websocket, loop, ip=client_ip)
+
+    # Refresh DB last_seen & sync user's accessory devices if this UUID is already linked
+    sp = database.find_speaker_by_uuid(clean_uuid)
+    if sp:
+        database.update_speaker_runtime(sp["id"], last_seen=time.time())
+        for dev in database.list_devices(sp["user_id"]):
+            try:
+                await websocket.send_text(
+                    json.dumps({"action": "register_device", "device": dev["slug"]}, separators=(",", ":"))
+                )
+            except Exception:
+                break
+
+    try:
+        while True:
+            raw = await websocket.receive_text()
+            try:
+                msg = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+
+            if msg.get("type") == "hello":
+                cierra_bridge.ws_hub.update_meta(
+                    clean_uuid,
+                    ip=msg.get("ip") or client_ip,
+                    volume=msg.get("volume"),
+                    c6_online=msg.get("c6_online"),
+                )
+                if sp:
+                    database.update_speaker_runtime(
+                        sp["id"],
+                        ip=msg.get("ip") or sp["ip"] or "cloud-ws",
+                        volume=msg.get("volume"),
+                        last_seen=time.time(),
+                    )
+            elif "ok" in msg:
+                cierra_bridge.ws_hub.notify_ack(clean_uuid, msg)
+            elif msg.get("event") == "state" and msg.get("device"):
+                database.update_device_state_by_speaker_uuid(
+                    clean_uuid, str(msg["device"]), int(msg.get("val", 0))
+                )
+    except WebSocketDisconnect:
+        pass
+    finally:
+        cierra_bridge.ws_hub.unregister(clean_uuid, websocket)
+
+
+# --- AUTH ROUTES ---
+@app.post("/api/auth/register")
+def api_register(body: AuthRequest):
+    try:
+        return database.create_user(body.username, body.password)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/auth/login")
+def api_login(body: AuthRequest):
+    user = database.authenticate_user(body.username, body.password)
+    if not user:
+        raise HTTPException(status_code=401, detail="Utilizator sau parolă incorectă.")
+    return user
+
+
+@app.get("/api/auth/me")
+def api_me(user: dict[str, Any] = Depends(require_user)):
+    return {"id": user["id"], "username": user["username"]}
+
+
+@app.post("/api/auth/logout")
+def api_logout(user: dict[str, Any] = Depends(require_user)):
+    database.delete_session(user["token"])
+    return {"ok": True}
+
+
+# --- SPEAKER & UUID PAIRING ROUTES ---
+@app.get("/api/speakers/discover")
+async def api_discover_speakers(user: dict[str, Any] = Depends(require_user)):
+    found = await asyncio.to_thread(cierra_bridge.discover_speakers, 4444, 2.0)
+    # Refresh IP for already-linked speakers if found on LAN
+    user_speakers = database.list_speakers(user["id"])
+    by_uuid = {s["uuid"]: s for s in user_speakers}
+    for sp in found:
+        if sp["uuid"] in by_uuid:
+            database.update_speaker_runtime(
+                by_uuid[sp["uuid"]]["id"],
+                ip=sp["ip"],
+                volume=sp.get("volume"),
+                last_seen=time.time(),
+            )
+    return {"discovered": found}
+
+
+@app.get("/api/speakers")
+def api_list_speakers(user: dict[str, Any] = Depends(require_user)):
+    speakers = database.list_speakers(user["id"])
+    for sp in speakers:
+        sp["cloud_connected"] = cierra_bridge.ws_hub.is_connected(sp["uuid"])
+    return {"speakers": speakers}
+
+
+@app.post("/api/speakers/link")
+async def api_link_speaker(body: LinkSpeakerRequest, user: dict[str, Any] = Depends(require_user)):
+    ip = body.ip.strip()
+    audio_port = body.audio_port
+    cmd_port = body.cmd_port
+
+    # Check already-connected Cloud WebSocket speakers or LAN discovery by UUID
+    if not ip:
+        discovered = await asyncio.to_thread(cierra_bridge.discover_speakers, 4444, 1.5)
+        for sp in discovered:
+            if sp["uuid"].lower() == body.uuid.strip().lower():
+                ip = sp["ip"]
+                audio_port = sp["audio_port"]
+                cmd_port = sp["cmd_port"]
+                break
+
+    try:
+        speaker = database.link_speaker(
+            user["id"],
+            body.uuid,
+            name=body.name,
+            ip=ip,
+            audio_port=audio_port,
+            cmd_port=cmd_port,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # Sync existing accessory devices to the newly linked speaker
+    if cierra_bridge.speaker_is_reachable(speaker):
+        for dev in database.list_devices(user["id"]):
+            cierra_bridge.send_speaker_command(
+                speaker,
+                {"action": "register_device", "device": dev["slug"]},
+                wait_ack=False,
+            )
+    speaker["cloud_connected"] = cierra_bridge.ws_hub.is_connected(speaker["uuid"])
+    return {"speaker": speaker}
+
+
+@app.delete("/api/speakers/{speaker_id}")
+def api_delete_speaker(speaker_id: int, user: dict[str, Any] = Depends(require_user)):
+    if not database.delete_speaker(user["id"], speaker_id):
+        raise HTTPException(status_code=404, detail="Boxa nu a fost găsită.")
+    return {"ok": True}
+
+
+@app.post("/api/speakers/{speaker_id}/ping")
+async def api_ping_speaker(speaker_id: int, user: dict[str, Any] = Depends(require_user)):
+    speaker = database.get_speaker(user["id"], speaker_id)
+    if not speaker:
+        raise HTTPException(status_code=404, detail="Boxa nu a fost găsită.")
+
+    res = await asyncio.to_thread(cierra_bridge.send_speaker_command, speaker, {"action": "ping"}, wait_ack=True)
+    if not res.get("ack"):
+        # Re-discover in case DHCP IP changed
+        discovered = await asyncio.to_thread(cierra_bridge.discover_speakers, 4444, 1.8)
+        for sp in discovered:
+            if sp["uuid"].lower() == speaker["uuid"].lower():
+                speaker = database.update_speaker_runtime(
+                    speaker["id"], ip=sp["ip"], volume=sp.get("volume"), last_seen=time.time()
+                )
+                res = await asyncio.to_thread(
+                    cierra_bridge.send_speaker_command, speaker, {"action": "ping"}, wait_ack=True
+                )
+                break
+    else:
+        ack = res["ack"]
+        speaker = database.update_speaker_runtime(
+            speaker["id"],
+            ip=ack.get("ip") or speaker["ip"],
+            volume=ack.get("volume"),
+            last_seen=time.time(),
+        )
+
+    return {"online": bool(res.get("ack")), "ack": res.get("ack"), "speaker": speaker}
+
+
+@app.post("/api/speakers/{speaker_id}/volume")
+def api_speaker_volume(speaker_id: int, body: VolumeRequest, user: dict[str, Any] = Depends(require_user)):
+    speaker = database.get_speaker(user["id"], speaker_id)
+    if not speaker:
+        raise HTTPException(status_code=404, detail="Boxa nu a fost găsită.")
+    updated = database.update_speaker_runtime(speaker_id, volume=body.volume)
+    cierra_bridge.audio_manager.set_gain(body.volume)
+    cmd = cierra_bridge.send_speaker_command(updated, {"action": "volume", "val": body.volume}, wait_ack=False)
+    return {"speaker": updated, "sent": cmd["sent"]}
+
+
+@app.post("/api/speakers/{speaker_id}/tone")
+def api_speaker_tone(speaker_id: int, body: ToneRequest, user: dict[str, Any] = Depends(require_user)):
+    speaker = database.get_speaker(user["id"], speaker_id)
+    if not speaker:
+        raise HTTPException(status_code=404, detail="Boxa nu a fost găsită.")
+    cmd = cierra_bridge.send_speaker_command(speaker, {"action": body.tone}, wait_ack=True)
+    return {"ok": True, "sent": cmd["sent"], "ack": cmd.get("ack")}
+
+
+# --- ACCESSORY DEVICES (XIAO ESP32-C6 NODES) ---
+@app.get("/api/devices")
+def api_list_devices(user: dict[str, Any] = Depends(require_user)):
+    return {"devices": database.list_devices(user["id"])}
+
+
+@app.post("/api/devices")
+def api_create_device(body: CreateDeviceRequest, user: dict[str, Any] = Depends(require_user)):
+    try:
+        dev = database.create_device(
+            user["id"],
+            name=body.name,
+            device_type=body.device_type,
+            slug=body.slug,
+            mac_address=body.mac_address,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    speaker = database.get_primary_speaker(user["id"])
+    synced = False
+    if cierra_bridge.speaker_is_reachable(speaker):
+        cmd = cierra_bridge.send_speaker_command(
+            speaker, {"action": "register_device", "device": dev["slug"]}, wait_ack=True
+        )
+        synced = bool(cmd.get("sent"))
+    return {"device": dev, "synced_to_speaker": synced}
+
+
+@app.patch("/api/devices/{device_id}")
+def api_update_device(device_id: int, body: UpdateDeviceRequest, user: dict[str, Any] = Depends(require_user)):
+    dev = database.update_device(user["id"], device_id, name=body.name, device_type=body.device_type)
+    if not dev:
+        raise HTTPException(status_code=404, detail="Dispozitivul nu a fost găsit.")
+    return {"device": dev}
+
+
+@app.post("/api/devices/{device_id}/toggle")
+def api_toggle_device(device_id: int, body: ToggleDeviceRequest, user: dict[str, Any] = Depends(require_user)):
+    dev = database.get_device(user["id"], device_id)
+    if not dev:
+        raise HTTPException(status_code=404, detail="Dispozitivul nu a fost găsit.")
+    new_state = (1 if body.state else 0) if body.state is not None else (0 if dev["state"] else 1)
+    updated = database.update_device(user["id"], device_id, state=new_state)
+    speaker = database.get_primary_speaker(user["id"])
+    cmd = cierra_bridge.send_speaker_command(
+        speaker,
+        {"action": "relay", "device": dev["slug"], "state": new_state},
+        wait_ack=True,
+    )
+    return {"device": updated, "sent": cmd["sent"], "ack": cmd.get("ack")}
+
+
+@app.delete("/api/devices/{device_id}")
+def api_delete_device(device_id: int, user: dict[str, Any] = Depends(require_user)):
+    if not database.delete_device(user["id"], device_id):
+        raise HTTPException(status_code=404, detail="Dispozitivul nu a fost găsit.")
+    return {"ok": True}
+
+
+# --- YOUTUBE MUSIC ROUTES ---
+@app.get("/api/music/search")
+async def api_music_search(q: str = Query(min_length=1), user: dict[str, Any] = Depends(require_user)):
+    try:
+        items = await asyncio.to_thread(music_service.search_youtube_music, q, 12)
+        return {"results": items}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Căutarea YouTube Music a eșuat: {exc}") from exc
+
+
+@app.post("/api/music/play")
+async def api_music_play(body: PlayMusicRequest, user: dict[str, Any] = Depends(require_user)):
+    speaker = database.get_primary_speaker(user["id"])
+    if not cierra_bridge.speaker_is_reachable(speaker):
+        raise HTTPException(
+            status_code=400,
+            detail="Conectează mai întâi boxa Cierra (Cloud WebSocket sau IP activ pe Wi-Fi).",
+        )
+
+    try:
+        resolved = await asyncio.to_thread(music_service.resolve_audio_stream_url, body.video_id)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Nu am putut porni piesa: {exc}") from exc
+
+    track = {
+        "video_id": body.video_id,
+        "title": body.title or resolved["title"],
+        "artist": body.artist or resolved["artist"],
+        "duration": body.duration or resolved["duration"],
+        "thumbnail": body.thumbnail or resolved["thumbnail"],
+    }
+    cierra_bridge.audio_manager.play_url(
+        speaker,
+        resolved["stream_url"],
+        track,
+    )
+    return {"ok": True, "status": cierra_bridge.audio_manager.get_status()}
+
+
+@app.post("/api/music/pause")
+def api_music_pause(user: dict[str, Any] = Depends(require_user)):
+    cierra_bridge.audio_manager.pause()
+    return {"status": cierra_bridge.audio_manager.get_status()}
+
+
+@app.post("/api/music/resume")
+def api_music_resume(user: dict[str, Any] = Depends(require_user)):
+    cierra_bridge.audio_manager.resume()
+    return {"status": cierra_bridge.audio_manager.get_status()}
+
+
+@app.post("/api/music/stop")
+def api_music_stop(user: dict[str, Any] = Depends(require_user)):
+    cierra_bridge.audio_manager.stop()
+    return {"status": cierra_bridge.audio_manager.get_status()}
+
+
+@app.get("/api/music/status")
+def api_music_status(user: dict[str, Any] = Depends(require_user)):
+    return {"status": cierra_bridge.audio_manager.get_status()}
+
+
+# --- GROQ CHATBOT + TTS ROUTES ---
+@app.get("/api/chat/history")
+def api_chat_history(user: dict[str, Any] = Depends(require_user)):
+    return {"messages": database.list_chat_messages(user["id"], limit=50)}
+
+
+@app.delete("/api/chat/history")
+def api_chat_clear(user: dict[str, Any] = Depends(require_user)):
+    database.clear_chat_messages(user["id"])
+    return {"ok": True}
+
+
+@app.post("/api/chat/send")
+async def api_chat_send(body: ChatSendRequest, user: dict[str, Any] = Depends(require_user)):
+    settings = database.get_user_settings(user["id"])
+    speaker = database.get_primary_speaker(user["id"])
+
+    try:
+        reply_text, actions = await groq_service.run_groq_chat(user["id"], body.message, settings, speaker)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    tts_clip_id = ""
+    tts_sent_to_speaker = False
+    tts_error = ""
+    if settings.get("tts_enabled", True):
+        try:
+            tts_clip_id, _mp3, pcm_bytes = await tts_service.synthesize_tts(
+                reply_text, voice=settings.get("tts_voice", "ro-RO-AlinaNeural")
+            )
+            if pcm_bytes:
+                tts_sent_to_speaker = cierra_bridge.audio_manager.stream_tts_pcm(speaker, pcm_bytes)
+        except Exception as exc:
+            tts_error = str(exc)
+
+    user_msg = database.add_chat_message(user["id"], "user", body.message)
+    assistant_msg = database.add_chat_message(
+        user["id"], "assistant", reply_text, actions=actions, tts_clip_id=tts_clip_id
+    )
+    return {
+        "user_message": user_msg,
+        "assistant_message": assistant_msg,
+        "tts_clip_url": f"/api/tts/{tts_clip_id}" if tts_clip_id else "",
+        "tts_sent_to_speaker": tts_sent_to_speaker,
+        "tts_error": tts_error,
+        "devices": database.list_devices(user["id"]),
+        "music_status": cierra_bridge.audio_manager.get_status(),
+    }
+
+
+@app.get("/api/tts/{clip_id}")
+def api_get_tts(clip_id: str):
+    mp3 = tts_service.get_cached_mp3(clip_id)
+    if not mp3:
+        raise HTTPException(status_code=404, detail="Clipul audio a expirat.")
+    return Response(content=mp3, media_type="audio/mpeg")
+
+
+# --- SETTINGS ROUTES ---
+@app.get("/api/settings")
+def api_get_settings(user: dict[str, Any] = Depends(require_user)):
+    s = database.get_user_settings(user["id"])
+    return {
+        "has_groq_key": s["has_groq_key"],
+        "groq_key_preview": (s["groq_api_key"][:7] + "..." + s["groq_api_key"][-4:]) if len(s["groq_api_key"]) > 12 else "",
+        "groq_model": s["groq_model"],
+        "tts_voice": s["tts_voice"],
+        "tts_enabled": s["tts_enabled"],
+    }
+
+
+@app.put("/api/settings")
+def api_put_settings(body: SettingsUpdateRequest, user: dict[str, Any] = Depends(require_user)):
+    s = database.update_user_settings(
+        user["id"],
+        groq_api_key=body.groq_api_key,
+        groq_model=body.groq_model,
+        tts_voice=body.tts_voice,
+        tts_enabled=body.tts_enabled,
+    )
+    return {
+        "has_groq_key": s["has_groq_key"],
+        "groq_key_preview": (s["groq_api_key"][:7] + "..." + s["groq_api_key"][-4:]) if len(s["groq_api_key"]) > 12 else "",
+        "groq_model": s["groq_model"],
+        "tts_voice": s["tts_voice"],
+        "tts_enabled": s["tts_enabled"],
+    }
+
+
+# --- STATIC MOBILE-FIRST PWA FRONTEND ---
+STATIC_DIR = BASE_DIR / "static"
+if STATIC_DIR.exists():
+    app.mount("/", StaticFiles(directory=str(STATIC_DIR), html=True), name="static")
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    host = os.environ.get("CIERRA_HOST", "0.0.0.0")
+    port = int(os.environ.get("PORT", os.environ.get("CIERRA_PORT", "8000")))
+    lan_ip = cierra_bridge.get_lan_ip()
+    print("\n========================================================")
+    print("  Cierra Smart Speaker — Mobile WebApp Server")
+    print(f"  Deschide pe telefon (același Wi-Fi): http://{lan_ip}:{port}")
+    print(f"  Local pe PC:                         http://127.0.0.1:{port}")
+    print("========================================================\n")
+    uvicorn.run(app, host=host, port=port)

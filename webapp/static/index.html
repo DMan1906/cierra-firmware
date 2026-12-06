@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="ro">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#090d16" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <link rel="manifest" href="/manifest.json" />
+  <title>Cierra — Boxă Smart</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="phone-shell">
+    <!-- Toast notification -->
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <!-- AUTH SCREEN -->
+    <section id="auth-view" class="auth-view">
+      <div class="auth-hero">
+        <div class="logo-orb">
+          <svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+            <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+            <line x1="12" y1="19" x2="12" y2="22" />
+          </svg>
+        </div>
+        <h1>Cierra</h1>
+        <p>Asistentul tău vocal și hub-ul smart home</p>
+      </div>
+
+      <div class="auth-card">
+        <div class="auth-tabs">
+          <button id="auth-tab-login" class="auth-tab active" type="button">Autentificare</button>
+          <button id="auth-tab-register" class="auth-tab" type="button">Cont nou</button>
+        </div>
+        <form id="auth-form" autocomplete="on">
+          <label class="field">
+            <span>Utilizator</span>
+            <input id="auth-username" type="text" placeholder="ex. daniel" required minlength="3" autocomplete="username" />
+          </label>
+          <label class="field">
+            <span>Parolă</span>
+            <input id="auth-password" type="password" placeholder="Minim 4 caractere" required minlength="4" autocomplete="current-password" />
+          </label>
+          <button id="auth-submit" class="btn primary full" type="submit">Intră în cont</button>
+        </form>
+      </div>
+    </section>
+
+    <!-- MAIN MOBILE APP -->
+    <div id="app-view" class="app-view hidden">
+      <!-- Top App Bar -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <span class="brand-dot" id="speaker-status-dot"></span>
+          <div>
+            <div class="topbar-title" id="topbar-title">Cierra AI</div>
+            <div class="topbar-sub" id="topbar-sub">Nicio boxă conectată</div>
+          </div>
+        </div>
+        <button id="topbar-action" class="icon-btn" type="button" title="Acțiune rapidă" aria-label="Acțiune">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M3 6h18M8 6V4h8v2m-9 4v8m4-8v8m4-8v8M5 6l1 14h12l1-14" />
+          </svg>
+        </button>
+      </header>
+
+      <!-- TAB 1: CHATBOT (GROQ + TTS) -->
+      <main id="tab-chat" class="tab-panel active">
+        <div class="quick-chips" id="quick-chips">
+          <button class="chip" data-prompt="Aprinde lampa">Aprinde lampa</button>
+          <button class="chip" data-prompt="Stinge lumina">Stinge lumina</button>
+          <button class="chip" data-prompt="Pune muzică lofi relaxantă">Muzică lofi</button>
+          <button class="chip" data-prompt="Oprește muzica">Oprește muzica</button>
+        </div>
+
+        <div id="chat-list" class="chat-list"></div>
+
+        <form id="chat-form" class="chat-composer">
+          <button id="mic-btn" class="icon-btn mic-btn" type="button" title="Dictare vocală" aria-label="Microfon">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+              <line x1="12" y1="19" x2="12" y2="22" />
+            </svg>
+          </button>
+          <input id="chat-input" type="text" placeholder="Întreabă sau comandă boxa..." autocomplete="off" />
+          <button id="chat-send" class="send-btn" type="submit" aria-label="Trimite">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2">
+              <path d="M22 2 11 13" />
+              <path d="m22 2-7 20-4-9-9-4 20-7Z" />
+            </svg>
+          </button>
+        </form>
+      </main>
+
+      <!-- TAB 2: YOUTUBE MUSIC -->
+      <main id="tab-music" class="tab-panel">
+        <form id="music-search-form" class="search-bar">
+          <input id="music-query" type="search" placeholder="Caută pe YouTube Music..." autocomplete="off" />
+          <button class="btn primary compact" type="submit">Caută</button>
+        </form>
+
+        <div class="quick-chips">
+          <button class="chip music-chip" data-q="lofi hip hop beats">Lofi</button>
+          <button class="chip music-chip" data-q="pop hits 2025">Pop</button>
+          <button class="chip music-chip" data-q="deep house chill">Deep House</button>
+          <button class="chip music-chip" data-q="acoustic jazz cafe">Jazz</button>
+        </div>
+
+        <div id="music-now-card" class="now-card hidden">
+          <img id="now-thumb" src="" alt="" />
+          <div class="now-info">
+            <div id="now-title" class="now-title">—</div>
+            <div id="now-artist" class="now-artist">—</div>
+          </div>
+          <div class="now-controls">
+            <button id="now-toggle-btn" class="icon-btn solid" type="button" aria-label="Play/Pauză">❚❚</button>
+            <button id="now-stop-btn" class="icon-btn danger" type="button" aria-label="Stop">■</button>
+          </div>
+        </div>
+
+        <div id="music-results" class="music-results">
+          <div class="empty-state">Caută o melodie sau un artist din YouTube Music ca să o redai direct pe boxa Cierra.</div>
+        </div>
+      </main>
+
+      <!-- TAB 3: DISPOZITIVE ANEXE (XIAO C6) -->
+      <main id="tab-devices" class="tab-panel">
+        <div class="section-head">
+          <div>
+            <h2>Dispozitive anexe</h2>
+            <p class="muted">Noduri XIAO ESP32-C6 controlate prin ESP-NOW</p>
+          </div>
+          <button id="open-add-device" class="btn primary compact" type="button">+ Adaugă</button>
+        </div>
+
+        <div id="devices-grid" class="devices-grid"></div>
+      </main>
+
+      <!-- TAB 4: BOXĂ (UUID) & SETĂRI -->
+      <main id="tab-speaker" class="tab-panel">
+        <div id="linked-speaker-card" class="card hidden">
+          <div class="card-head">
+            <div>
+              <h3 id="sp-name">Boxa Cierra</h3>
+              <div class="mono-pill" id="sp-uuid">—</div>
+            </div>
+            <span id="sp-badge" class="badge">Offline</span>
+          </div>
+
+          <div class="meta-row">
+            <span>IP Wi-Fi: <strong id="sp-ip">—</strong></span>
+            <button id="sp-ping-btn" class="btn ghost compact" type="button">Ping</button>
+          </div>
+
+          <div class="slider-block">
+            <div class="slider-head">
+              <span>Volum boxă</span>
+              <strong id="sp-vol-label">100%</strong>
+            </div>
+            <input id="sp-vol-slider" type="range" min="0" max="100" step="5" value="100" />
+          </div>
+
+          <div class="tone-row">
+            <button class="btn ghost compact tone-btn" data-tone="test_audio" type="button">Test L/R</button>
+            <button class="btn ghost compact tone-btn" data-tone="notify" type="button">Notify</button>
+            <button class="btn ghost compact tone-btn" data-tone="alert" type="button">Alert</button>
+          </div>
+
+          <button id="sp-unlink-btn" class="btn danger-outline full" type="button">Deconectează boxa din cont</button>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>Conectează boxă prin UUID</h3>
+            <button id="discover-btn" class="btn ghost compact" type="button">Scanează Wi-Fi</button>
+          </div>
+          <div id="discovered-list" class="discovered-list hidden"></div>
+          <form id="link-speaker-form">
+            <label class="field">
+              <span>UUID unic al boxei Cierra</span>
+              <input id="link-uuid" type="text" placeholder="ex. c1e44a00-xxxx-4xxx-8xxx-xxxxxxxxxxxx" required />
+            </label>
+            <div class="two-col">
+              <label class="field">
+                <span>Nume boxă</span>
+                <input id="link-name" type="text" value="Boxa Cierra" />
+              </label>
+              <label class="field">
+                <span>IP (opțional)</span>
+                <input id="link-ip" type="text" placeholder="auto Wi-Fi" />
+              </label>
+            </div>
+            <button class="btn primary full" type="submit">Asociază boxa în cont</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <h3>Setări AI (Groq) & Voce TTS</h3>
+          <form id="settings-form">
+            <label class="field">
+              <span>Groq API Key <span id="groq-key-status" class="muted"></span></span>
+              <input id="set-groq-key" type="password" placeholder="gsk_... (lasă gol pentru a păstra cheia curentă)" autocomplete="off" />
+            </label>
+            <label class="field">
+              <span>Model Groq</span>
+              <select id="set-groq-model">
+                <option value="llama-3.3-70b-versatile">llama-3.3-70b-versatile (Recomandat)</option>
+                <option value="llama-3.1-8b-instant">llama-3.1-8b-instant (Ultra-rapid)</option>
+                <option value="qwen/qwen3-32b">qwen/qwen3-32b</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Voce TTS (română)</span>
+              <select id="set-tts-voice">
+                <option value="ro-RO-AlinaNeural">Alina (Feminin, natural)</option>
+                <option value="ro-RO-EmilNeural">Emil (Masculin, natural)</option>
+              </select>
+            </label>
+            <label class="toggle-row">
+              <span>Răspuns audio TTS pe boxă</span>
+              <input id="set-tts-enabled" type="checkbox" checked />
+            </label>
+            <button class="btn primary full" type="submit">Salvează setările</button>
+          </form>
+        </div>
+
+        <div class="card account-card">
+          <div>
+            <div class="muted">Conectat ca</div>
+            <strong id="account-username">—</strong>
+          </div>
+          <button id="logout-btn" class="btn danger-outline compact" type="button">Ieși din cont</button>
+        </div>
+      </main>
+
+      <!-- MINI NOW PLAYING BAR -->
+      <div id="mini-player" class="mini-player hidden">
+        <img id="mini-thumb" src="" alt="" />
+        <div class="mini-meta">
+          <div id="mini-title" class="mini-title">—</div>
+          <div id="mini-artist" class="mini-artist">—</div>
+        </div>
+        <button id="mini-toggle" class="icon-btn" type="button" aria-label="Pauză/Play">❚❚</button>
+        <button id="mini-stop" class="icon-btn" type="button" aria-label="Stop">✕</button>
+      </div>
+
+      <!-- BOTTOM MOBILE NAVIGATION -->
+      <nav class="bottom-nav" aria-label="Navigație principală">
+        <button class="nav-item active" data-tab="chat" type="button">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+          </svg>
+          <span>Chat</span>
+        </button>
+        <button class="nav-item" data-tab="music" type="button">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M9 18V5l12-2v13" />
+            <circle cx="6" cy="18" r="3" />
+            <circle cx="18" cy="16" r="3" />
+          </svg>
+          <span>Muzică</span>
+        </button>
+        <button class="nav-item" data-tab="devices" type="button">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M9 18h6M10 22h4M12 2a7 7 0 0 0-4 12.7V17h8v-2.3A7 7 0 0 0 12 2Z" />
+          </svg>
+          <span>Dispozitive</span>
+        </button>
+        <button class="nav-item" data-tab="speaker" type="button">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="4" y="2" width="16" height="20" rx="2" />
+            <circle cx="12" cy="14" r="4" />
+            <line x1="12" y1="6" x2="12.01" y2="6" />
+          </svg>
+          <span>Boxă</span>
+        </button>
+      </nav>
+    </div>
+
+    <!-- BOTTOM SHEET: ADD ACCESSORY DEVICE -->
+    <div id="device-modal" class="modal-backdrop hidden">
+      <div class="bottom-sheet">
+        <div class="sheet-handle"></div>
+        <div class="card-head">
+          <h3>Adaugă dispozitiv anexă</h3>
+          <button id="close-device-modal" class="icon-btn" type="button" aria-label="Închide">✕</button>
+        </div>
+        <form id="add-device-form">
+          <label class="field">
+            <span>Nume dispozitiv (ex. Lampă Birou)</span>
+            <input id="dev-name" type="text" placeholder="ex. Lampă Dormitor" required maxlength="40" />
+          </label>
+          <div class="two-col">
+            <label class="field">
+              <span>Tip</span>
+              <select id="dev-type">
+                <option value="lamp">Lampă</option>
+                <option value="plug">Priză smart</option>
+                <option value="relay">Releu</option>
+                <option value="sensor">Senzor</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>ID ESP-NOW (auto)</span>
+              <input id="dev-slug" type="text" placeholder="lampa" maxlength="15" />
+            </label>
+          </div>
+          <label class="field">
+            <span>Adresă MAC XIAO C6 (opțional)</span>
+            <input id="dev-mac" type="text" placeholder="AA:BB:CC:DD:EE:FF" />
+          </label>
+          <button class="btn primary full" type="submit">Salvează și sincronizează cu boxa</button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

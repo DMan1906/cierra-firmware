@@ -1,0 +1,528 @@
+"""Cloud WebSocket hub, LAN UDP/MQTT bridge, and real-time 24 kHz audio streaming for Cierra S3."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import socket
+import subprocess
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+from fastapi import WebSocket
+
+try:
+    import imageio_ffmpeg
+except Exception:
+    imageio_ffmpeg = None
+
+try:
+    import paho.mqtt.publish as mqtt_publish
+except Exception:
+    mqtt_publish = None
+
+AUDIO_SAMPLE_RATE = 24000
+AUDIO_CHANNELS = 2
+CHUNK_BYTES = 1024  # 256 stereo 16-bit frames (~10.67 ms) per packet
+DISCOVER_REQ = b"CIERRA_DISCOVER"
+
+
+def resolve_ffmpeg_exe() -> str:
+    """Prefer system ffmpeg (installed via Nixpacks on Linux), fall back to imageio-ffmpeg on Windows."""
+    sys_ffmpeg = shutil.which("ffmpeg")
+    if sys_ffmpeg:
+        return sys_ffmpeg
+    if imageio_ffmpeg is not None:
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    raise RuntimeError("FFmpeg nu este instalat (pe Dokploy/Nixpacks este furnizat automat via nixpacks.toml).")
+
+
+def get_lan_ip() -> str:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+
+
+def _broadcast_targets() -> list[str]:
+    targets = []
+    lan_ip = get_lan_ip()
+    parts = lan_ip.split(".")
+    if len(parts) == 4 and lan_ip != "127.0.0.1":
+        targets.append(f"{parts[0]}.{parts[1]}.{parts[2]}.255")
+    if "255.255.255.255" not in targets:
+        targets.append("255.255.255.255")
+    return targets
+
+
+@dataclass
+class SpeakerConnection:
+    uuid: str
+    ws: WebSocket
+    loop: asyncio.AbstractEventLoop
+    ip: str = ""
+    volume: int = 100
+    c6_online: bool = False
+    connected_at: float = field(default_factory=time.time)
+    last_ack: dict[str, Any] | None = None
+    ack_event: threading.Event = field(default_factory=threading.Event)
+
+
+class SpeakerWsHub:
+    """Tracks outbound persistent WebSocket connections initiated by XIAO ESP32-S3 speakers."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._conns: dict[str, SpeakerConnection] = {}
+
+    def register(self, uuid_str: str, ws: WebSocket, loop: asyncio.AbstractEventLoop, ip: str = "") -> SpeakerConnection:
+        key = uuid_str.strip().lower()
+        conn = SpeakerConnection(uuid=key, ws=ws, loop=loop, ip=ip)
+        with self._lock:
+            self._conns[key] = conn
+        return conn
+
+    def unregister(self, uuid_str: str, ws: WebSocket) -> None:
+        key = uuid_str.strip().lower()
+        with self._lock:
+            cur = self._conns.get(key)
+            if cur is not None and cur.ws is ws:
+                del self._conns[key]
+
+    def get(self, uuid_str: str | None) -> SpeakerConnection | None:
+        if not uuid_str:
+            return None
+        with self._lock:
+            return self._conns.get(uuid_str.strip().lower())
+
+    def is_connected(self, uuid_str: str | None) -> bool:
+        return self.get(uuid_str) is not None
+
+    def update_meta(self, uuid_str: str, *, ip: str | None = None, volume: int | None = None, c6_online: bool | None = None) -> None:
+        conn = self.get(uuid_str)
+        if not conn:
+            return
+        with self._lock:
+            if ip:
+                conn.ip = ip
+            if volume is not None:
+                conn.volume = volume
+            if c6_online is not None:
+                conn.c6_online = c6_online
+
+    def notify_ack(self, uuid_str: str, ack_payload: dict[str, Any]) -> None:
+        conn = self.get(uuid_str)
+        if not conn:
+            return
+        conn.last_ack = ack_payload
+        conn.ack_event.set()
+
+    def list_connected(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [
+                {
+                    "uuid": c.uuid,
+                    "ip": c.ip or "cloud-ws",
+                    "audio_port": 4444,
+                    "cmd_port": 4445,
+                    "volume": c.volume,
+                    "c6_online": c.c6_online,
+                    "transport": "cloud_ws",
+                }
+                for c in self._conns.values()
+            ]
+
+    def send_text_sync(self, uuid_str: str, text: str, timeout: float = 1.0) -> bool:
+        conn = self.get(uuid_str)
+        if not conn:
+            return False
+        try:
+            fut = asyncio.run_coroutine_threadsafe(conn.ws.send_text(text), conn.loop)
+            fut.result(timeout=timeout)
+            return True
+        except Exception:
+            return False
+
+    def send_bytes_sync(self, uuid_str: str, data: bytes, timeout: float = 0.5) -> bool:
+        conn = self.get(uuid_str)
+        if not conn:
+            return False
+        try:
+            fut = asyncio.run_coroutine_threadsafe(conn.ws.send_bytes(data), conn.loop)
+            fut.result(timeout=timeout)
+            return True
+        except Exception:
+            return False
+
+
+ws_hub = SpeakerWsHub()
+
+
+def speaker_is_reachable(speaker: dict[str, Any] | None) -> bool:
+    if not speaker:
+        return False
+    if ws_hub.is_connected(speaker.get("uuid")):
+        return True
+    ip = (speaker.get("ip") or "").strip()
+    return bool(ip and ip != "cloud-ws")
+
+
+def discover_speakers(audio_port: int = 4444, timeout: float = 1.6) -> list[dict[str, Any]]:
+    """Return both Cloud WebSocket speakers and LAN UDP-discovered Cierra S3 speakers."""
+    found: dict[str, dict[str, Any]] = {}
+
+    # 1. Already-connected Cloud WebSocket speakers (works on Dokploy cloud!)
+    for item in ws_hub.list_connected():
+        found[item["uuid"]] = item
+
+    # 2. Local LAN UDP broadcast scan (works when running locally on home Wi-Fi)
+    targets = _broadcast_targets()
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            sock.settimeout(0.2)
+
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                for bcast in targets:
+                    try:
+                        sock.sendto(DISCOVER_REQ, (bcast, audio_port))
+                    except OSError:
+                        pass
+
+                try:
+                    data, addr = sock.recvfrom(512)
+                    if data == b"CIERRA_S3_AUDIO":
+                        key = f"legacy-{addr[0].replace('.', '-')}"
+                        found.setdefault(
+                            key,
+                            {
+                                "uuid": key,
+                                "ip": addr[0],
+                                "audio_port": audio_port,
+                                "cmd_port": 4445,
+                                "volume": 100,
+                                "c6_online": False,
+                                "transport": "lan_udp",
+                            },
+                        )
+                        continue
+                    payload = json.loads(data.decode("utf-8", errors="ignore"))
+                    if payload.get("type") == "CIERRA_S3" and payload.get("uuid"):
+                        uuid_val = str(payload["uuid"]).lower()
+                        found.setdefault(
+                            uuid_val,
+                            {
+                                "uuid": uuid_val,
+                                "ip": payload.get("ip") or addr[0],
+                                "audio_port": int(payload.get("audio_port", audio_port)),
+                                "cmd_port": int(payload.get("cmd_port", 4445)),
+                                "volume": int(payload.get("volume", 100)),
+                                "c6_online": bool(payload.get("c6_online", False)),
+                                "transport": "lan_udp",
+                            },
+                        )
+                except socket.timeout:
+                    continue
+                except (OSError, json.JSONDecodeError):
+                    continue
+    except OSError:
+        pass
+
+    return list(found.values())
+
+
+def send_speaker_command(
+    speaker: dict[str, Any] | None,
+    payload: dict[str, Any],
+    *,
+    wait_ack: bool = True,
+    timeout: float = 0.8,
+) -> dict[str, Any]:
+    """Send JSON command to Cierra S3 via Cloud WebSocket (priority), LAN UDP 4445, and optional MQTT."""
+    result: dict[str, Any] = {"sent": False, "ack": None, "transport": []}
+    raw_str = json.dumps(payload, separators=(",", ":"))
+    raw = raw_str.encode("utf-8")
+
+    # 1. Cloud WebSocket tunnel (primary when hosted on Dokploy!)
+    uuid_str = (speaker or {}).get("uuid", "")
+    conn = ws_hub.get(uuid_str)
+    if conn is not None:
+        conn.ack_event.clear()
+        if ws_hub.send_text_sync(uuid_str, raw_str, timeout=timeout):
+            result["sent"] = True
+            result["transport"].append("cloud_ws")
+            if wait_ack and conn.ack_event.wait(timeout=timeout):
+                result["ack"] = conn.last_ack
+
+    # 2. Direct LAN UDP command (fallback / local mode)
+    ip = (speaker or {}).get("ip", "").strip()
+    cmd_port = int((speaker or {}).get("cmd_port", 4445))
+    if not result["sent"] and ip and ip != "cloud-ws":
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.settimeout(timeout)
+                sock.sendto(raw, (ip, cmd_port))
+                result["sent"] = True
+                result["transport"].append("lan_udp")
+                if wait_ack:
+                    try:
+                        data, _ = sock.recvfrom(512)
+                        result["ack"] = json.loads(data.decode("utf-8", errors="ignore"))
+                    except (socket.timeout, json.JSONDecodeError):
+                        pass
+        except OSError as exc:
+            result["udp_error"] = str(exc)
+
+    # 3. Optional MQTT publish if MQTT_BROKER is configured
+    broker = os.environ.get("MQTT_BROKER", "").strip()
+    if broker and mqtt_publish is not None:
+        port = int(os.environ.get("MQTT_PORT", "1883"))
+        topic = f"cierra/{uuid_str}/cmd" if uuid_str else "cierra/cmd"
+        try:
+            mqtt_publish.single(topic, payload=raw, hostname=broker, port=port)
+            mqtt_publish.single("cierra/cmd", payload=raw, hostname=broker, port=port)
+            result["sent"] = True
+            result["transport"].append("mqtt")
+        except Exception as exc:
+            result["mqtt_error"] = str(exc)
+
+    return result
+
+
+class AudioStreamManager:
+    """Streams YouTube Music (via FFmpeg) and TTS PCM over Cloud WebSocket or LAN UDP 4444."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._tts_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._pause_event = threading.Event()
+        self._tts_active = threading.Event()
+        self._music_thread: threading.Thread | None = None
+        self._ffmpeg_proc: subprocess.Popen | None = None
+        self._track: dict[str, Any] | None = None
+        self._started_at: float = 0.0
+        self._gain: float = 1.0
+        self._last_error: str = ""
+
+    def set_gain(self, volume_percent: int) -> None:
+        with self._lock:
+            self._gain = max(0.0, min(1.5, volume_percent / 100.0))
+
+    def get_status(self) -> dict[str, Any]:
+        with self._lock:
+            running = self._music_thread is not None and self._music_thread.is_alive()
+            paused = self._pause_event.is_set()
+            return {
+                "playing": running and not paused,
+                "paused": running and paused,
+                "tts_speaking": self._tts_active.is_set(),
+                "track": self._track if running else None,
+                "elapsed_sec": int(time.time() - self._started_at) if running and self._started_at else 0,
+                "error": self._last_error,
+            }
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._pause_event.clear()
+        with self._lock:
+            proc = self._ffmpeg_proc
+            self._ffmpeg_proc = None
+            thread = self._music_thread
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=1.5)
+        with self._lock:
+            self._music_thread = None
+            self._track = None
+            self._started_at = 0.0
+
+    def pause(self) -> None:
+        self._pause_event.set()
+
+    def resume(self) -> None:
+        self._pause_event.clear()
+
+    def play_url(self, speaker: dict[str, Any], stream_url: str, track_info: dict[str, Any]) -> None:
+        self.stop()
+        self._stop_event.clear()
+        self._pause_event.clear()
+        speaker_uuid = speaker.get("uuid", "")
+        ip = (speaker.get("ip") or "").strip()
+        audio_port = int(speaker.get("audio_port", 4444))
+        with self._lock:
+            self._track = track_info
+            self._started_at = time.time()
+            self._last_error = ""
+            t = threading.Thread(
+                target=self._stream_worker,
+                args=(speaker_uuid, ip, audio_port, stream_url),
+                daemon=True,
+                name="CierraMusicStream",
+            )
+            self._music_thread = t
+        t.start()
+
+    def _scale_pcm(self, chunk: bytes) -> bytes:
+        gain = self._gain
+        if abs(gain - 1.0) < 0.02:
+            return chunk
+        samples = np.frombuffer(chunk, dtype="<i2").astype(np.float32) * gain
+        return np.clip(samples, -32768.0, 32767.0).astype("<i2").tobytes()
+
+    @staticmethod
+    def _send_audio_chunk(sock: socket.socket | None, speaker_uuid: str, ip: str, audio_port: int, packet: bytes) -> bool:
+        if ws_hub.is_connected(speaker_uuid):
+            return ws_hub.send_bytes_sync(speaker_uuid, packet, timeout=0.4)
+        if sock is not None and ip and ip != "cloud-ws":
+            sock.sendto(packet, (ip, audio_port))
+            return True
+        return False
+
+    def _stream_worker(self, speaker_uuid: str, ip: str, audio_port: int, stream_url: str) -> None:
+        try:
+            ffmpeg_exe = resolve_ffmpeg_exe()
+        except Exception as exc:
+            with self._lock:
+                self._last_error = str(exc)
+            return
+
+        cmd = [
+            ffmpeg_exe,
+            "-loglevel",
+            "error",
+            "-reconnect",
+            "1",
+            "-reconnect_streamed",
+            "1",
+            "-reconnect_delay_max",
+            "5",
+            "-i",
+            stream_url,
+            "-vn",
+            "-f",
+            "s16le",
+            "-ar",
+            str(AUDIO_SAMPLE_RATE),
+            "-ac",
+            str(AUDIO_CHANNELS),
+            "pipe:1",
+        ]
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                creationflags=creationflags,
+            )
+        except Exception as exc:
+            with self._lock:
+                self._last_error = f"FFmpeg start error: {exc}"
+            return
+
+        with self._lock:
+            self._ffmpeg_proc = proc
+
+        chunk_dt = (CHUNK_BYTES // 4) / float(AUDIO_SAMPLE_RATE)  # ~10.667 ms
+
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                next_tick = time.perf_counter()
+                assert proc.stdout is not None
+                while not self._stop_event.is_set():
+                    if self._pause_event.is_set() or self._tts_active.is_set():
+                        time.sleep(0.05)
+                        next_tick = time.perf_counter()
+                        continue
+
+                    data = proc.stdout.read(CHUNK_BYTES)
+                    if not data:
+                        break
+                    usable = len(data) & ~3
+                    if usable == 0:
+                        continue
+
+                    packet = self._scale_pcm(data[:usable])
+                    self._send_audio_chunk(sock, speaker_uuid, ip, audio_port, packet)
+
+                    next_tick += chunk_dt
+                    sleep_s = next_tick - time.perf_counter()
+                    if sleep_s > 0:
+                        time.sleep(sleep_s)
+                    elif sleep_s < -0.15:
+                        next_tick = time.perf_counter()
+        except Exception as exc:
+            with self._lock:
+                self._last_error = str(exc)
+        finally:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            with self._lock:
+                if self._ffmpeg_proc is proc:
+                    self._ffmpeg_proc = None
+                if self._music_thread is threading.current_thread():
+                    self._music_thread = None
+                    self._track = None
+                    self._started_at = 0.0
+
+    def stream_tts_pcm(self, speaker: dict[str, Any] | None, pcm_bytes: bytes) -> bool:
+        """Duck active music, stream TTS 24 kHz stereo PCM over Cloud WS or LAN UDP, then resume."""
+        if not speaker_is_reachable(speaker) or not pcm_bytes:
+            return False
+
+        speaker_uuid = speaker.get("uuid", "")
+        ip = (speaker.get("ip") or "").strip()
+        audio_port = int(speaker.get("audio_port", 4444))
+
+        def _worker() -> None:
+            with self._tts_lock:
+                self._tts_active.set()
+                time.sleep(0.12)
+                chunk_dt = (CHUNK_BYTES // 4) / float(AUDIO_SAMPLE_RATE)
+                try:
+                    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                        usable = len(pcm_bytes) & ~3
+                        next_tick = time.perf_counter()
+                        for off in range(0, usable, CHUNK_BYTES):
+                            self._send_audio_chunk(sock, speaker_uuid, ip, audio_port, pcm_bytes[off : off + CHUNK_BYTES])
+                            next_tick += chunk_dt
+                            sleep_s = next_tick - time.perf_counter()
+                            if sleep_s > 0:
+                                time.sleep(sleep_s)
+                            elif sleep_s < -0.15:
+                                next_tick = time.perf_counter()
+                        silence = b"\x00" * CHUNK_BYTES
+                        for _ in range(10):
+                            self._send_audio_chunk(sock, speaker_uuid, ip, audio_port, silence)
+                            time.sleep(chunk_dt)
+                finally:
+                    self._tts_active.clear()
+
+        threading.Thread(target=_worker, daemon=True, name="CierraTtsStream").start()
+        return True
+
+
+audio_manager = AudioStreamManager()

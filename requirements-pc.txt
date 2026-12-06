@@ -1,0 +1,3 @@
+# Dependențe opționale doar pentru scriptul Windows de streaming loopback (stream_to_cierra.py)
+numpy>=1.26.0
+PyAudioWPatch>=0.2.12; sys_platform == "win32"

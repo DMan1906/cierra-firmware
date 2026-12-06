@@ -1,0 +1,629 @@
+const state = {
+  token: localStorage.getItem("cierra_token") || "",
+  user: null,
+  authMode: "login",
+  activeTab: "chat",
+  speaker: null,
+  speakerOnline: false,
+  devices: [],
+  messages: [],
+  musicStatus: null,
+  pollTimer: null,
+};
+
+const $ = (id) => document.getElementById(id);
+
+function showToast(msg, isError = false) {
+  const el = $("toast");
+  el.textContent = msg;
+  el.classList.toggle("error", isError);
+  el.classList.remove("hidden");
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.add("hidden"), 3200);
+}
+
+async function api(path, options = {}) {
+  const headers = { ...(options.headers || {}) };
+  if (state.token) headers["Authorization"] = `Bearer ${state.token}`;
+  if (options.body && !(options.body instanceof FormData)) {
+    headers["Content-Type"] = "application/json";
+  }
+  const resp = await fetch(path, { ...options, headers });
+  let data = null;
+  try {
+    data = await resp.json();
+  } catch {
+    data = null;
+  }
+  if (!resp.ok) {
+    if (resp.status === 401 && state.token) {
+      logoutLocal();
+    }
+    throw new Error((data && data.detail) || `Eroare server (${resp.status})`);
+  }
+  return data;
+}
+
+function slugPreview(name) {
+  return name
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_|_$/g, "")
+    .slice(0, 15) || "dev";
+}
+
+function logoutLocal() {
+  state.token = "";
+  state.user = null;
+  localStorage.removeItem("cierra_token");
+  if (state.pollTimer) clearInterval(state.pollTimer);
+  $("app-view").classList.add("hidden");
+  $("auth-view").classList.remove("hidden");
+}
+
+// --- AUTH ---
+function setAuthMode(mode) {
+  state.authMode = mode;
+  $("auth-tab-login").classList.toggle("active", mode === "login");
+  $("auth-tab-register").classList.toggle("active", mode === "register");
+  $("auth-submit").textContent = mode === "login" ? "Intră în cont" : "Creează cont";
+}
+
+$("auth-tab-login").addEventListener("click", () => setAuthMode("login"));
+$("auth-tab-register").addEventListener("click", () => setAuthMode("register"));
+
+$("auth-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const username = $("auth-username").value.trim();
+  const password = $("auth-password").value;
+  const endpoint = state.authMode === "login" ? "/api/auth/login" : "/api/auth/register";
+  try {
+    const res = await api(endpoint, { method: "POST", body: JSON.stringify({ username, password }) });
+    state.token = res.token;
+    state.user = { id: res.id, username: res.username };
+    localStorage.setItem("cierra_token", state.token);
+    await enterApp();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
+
+$("logout-btn").addEventListener("click", async () => {
+  try { await api("/api/auth/logout", { method: "POST" }); } catch {}
+  logoutLocal();
+});
+
+// --- NAVIGATION ---
+const TAB_TITLES = {
+  chat: "Cierra AI",
+  music: "YouTube Music",
+  devices: "Dispozitive",
+  speaker: "Boxă & Setări",
+};
+
+function switchTab(tab) {
+  state.activeTab = tab;
+  document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
+  document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+  $(`tab-${tab}`).classList.add("active");
+  $("topbar-title").textContent = TAB_TITLES[tab] || "Cierra";
+  $("topbar-action").classList.toggle("hidden", tab !== "chat");
+}
+
+document.querySelectorAll(".nav-item").forEach((btn) => {
+  btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+});
+
+$("topbar-action").addEventListener("click", async () => {
+  if (state.activeTab !== "chat") return;
+  try {
+    await api("/api/chat/history", { method: "DELETE" });
+    state.messages = [];
+    renderChat();
+    showToast("Istoric chat șters.");
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
+
+// --- RENDERING ---
+function renderSpeaker() {
+  const sp = state.speaker;
+  const isOnline = Boolean(sp && (sp.cloud_connected || state.speakerOnline));
+  const dot = $("speaker-status-dot");
+  dot.classList.toggle("online", isOnline);
+
+  if (!sp) {
+    $("topbar-sub").textContent = "Nicio boxă conectată (adaugă UUID)";
+    $("linked-speaker-card").classList.add("hidden");
+    return;
+  }
+
+  const modeLabel = sp.cloud_connected ? "Cloud WS" : (sp.ip || "fără IP");
+  $("topbar-sub").textContent = `${sp.name} • ${modeLabel}`;
+  $("linked-speaker-card").classList.remove("hidden");
+  $("sp-name").textContent = sp.name;
+  $("sp-uuid").textContent = sp.uuid;
+  $("sp-ip").textContent = sp.cloud_connected ? `Cloud (${sp.ip || "WSS"})` : (sp.ip || "necunoscut");
+  $("sp-vol-slider").value = sp.volume;
+  $("sp-vol-label").textContent = `${sp.volume}%`;
+  const badge = $("sp-badge");
+  badge.textContent = sp.cloud_connected ? "Online Cloud" : (state.speakerOnline ? "Online LAN" : "Offline");
+  badge.classList.toggle("online", isOnline);
+}
+
+function renderDevices() {
+  const grid = $("devices-grid");
+  if (!state.devices.length) {
+    grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1">Nu ai încă dispozitive anexe.<br/>Apasă <strong>+ Adaugă</strong> pentru o lampă XIAO ESP32-C6.</div>`;
+    return;
+  }
+  grid.innerHTML = "";
+  for (const dev of state.devices) {
+    const tile = document.createElement("div");
+    tile.className = `device-tile ${dev.state ? "on" : ""}`;
+    tile.innerHTML = `
+      <div class="tile-top">
+        <span class="tile-state">${dev.state ? "APRINS" : "STINS"}</span>
+        <button class="icon-btn" style="width:28px;height:28px;font-size:0.75rem" data-del="${dev.id}" title="Șterge">✕</button>
+      </div>
+      <div>
+        <div class="tile-name"></div>
+        <div class="tile-slug">ESP-NOW: ${dev.slug}</div>
+      </div>
+      <div class="tile-actions">
+        <button class="btn ${dev.state ? "ghost" : "primary"} compact" data-toggle="${dev.id}">
+          ${dev.state ? "Stinge" : "Aprinde"}
+        </button>
+      </div>
+    `;
+    tile.querySelector(".tile-name").textContent = dev.name;
+    tile.querySelector(`[data-toggle="${dev.id}"]`).addEventListener("click", () => toggleDevice(dev.id));
+    tile.querySelector(`[data-del="${dev.id}"]`).addEventListener("click", () => removeDevice(dev.id, dev.name));
+    grid.appendChild(tile);
+  }
+}
+
+function renderChat() {
+  const list = $("chat-list");
+  if (!state.messages.length) {
+    list.innerHTML = `<div class="empty-state">Salut! Sunt <strong>Cierra</strong>.<br/>Îmi poți spune să aprind/sting dispozitivele tale, să pun muzică din YouTube Music sau să îți răspund vocal pe boxă.</div>`;
+    return;
+  }
+  list.innerHTML = "";
+  for (const msg of state.messages) {
+    const div = document.createElement("div");
+    div.className = `msg ${msg.role}`;
+    const textEl = document.createElement("div");
+    textEl.textContent = msg.content;
+    div.appendChild(textEl);
+
+    if (msg.actions && msg.actions.length) {
+      const actWrap = document.createElement("div");
+      actWrap.className = "msg-actions";
+      for (const a of msg.actions) {
+        const pill = document.createElement("span");
+        pill.className = `action-pill ${a.ok ? "" : "fail"}`;
+        pill.textContent = `⚡ ${a.label}`;
+        actWrap.appendChild(pill);
+      }
+      div.appendChild(actWrap);
+    }
+
+    if (msg.role === "assistant" && msg.tts_clip_id) {
+      const replay = document.createElement("button");
+      replay.className = "tts-replay";
+      replay.type = "button";
+      replay.textContent = "🔊 Ascultă pe telefon";
+      replay.addEventListener("click", () => {
+        const audio = new Audio(`/api/tts/${msg.tts_clip_id}`);
+        audio.play().catch(() => showToast("Clipul audio a expirat.", true));
+      });
+      div.appendChild(replay);
+    }
+    list.appendChild(div);
+  }
+  list.scrollTop = list.scrollHeight;
+}
+
+function renderMusicStatus() {
+  const st = state.musicStatus;
+  const active = Boolean(st && st.track);
+  $("now-card")?.classList.toggle("hidden", !active);
+  $("music-now-card").classList.toggle("hidden", !active);
+  $("mini-player").classList.toggle("hidden", !active);
+  if (!active) return;
+
+  const t = st.track;
+  $("now-thumb").src = t.thumbnail || "";
+  $("now-title").textContent = t.title;
+  $("now-artist").textContent = t.artist;
+  $("now-toggle-btn").textContent = st.paused ? "▶" : "❚❚";
+
+  $("mini-thumb").src = t.thumbnail || "";
+  $("mini-title").textContent = t.title;
+  $("mini-artist").textContent = st.paused ? "În pauză" : t.artist;
+  $("mini-toggle").textContent = st.paused ? "▶" : "❚❚";
+}
+
+// --- DATA LOADING ---
+async function refreshAll() {
+  const [spRes, devRes, chatRes, setRes, musRes] = await Promise.all([
+    api("/api/speakers"),
+    api("/api/devices"),
+    api("/api/chat/history"),
+    api("/api/settings"),
+    api("/api/music/status"),
+  ]);
+
+  state.speaker = spRes.speakers[0] || null;
+  state.devices = devRes.devices || [];
+  state.messages = chatRes.messages || [];
+  state.musicStatus = musRes.status;
+
+  $("groq-key-status").textContent = setRes.has_groq_key ? `(activă: ${setRes.groq_key_preview})` : "(neconfigurată)";
+  $("set-groq-model").value = setRes.groq_model || "llama-3.3-70b-versatile";
+  $("set-tts-voice").value = setRes.tts_voice || "ro-RO-AlinaNeural";
+  $("set-tts-enabled").checked = Boolean(setRes.tts_enabled);
+
+  renderSpeaker();
+  renderDevices();
+  renderChat();
+  renderMusicStatus();
+
+  if (state.speaker) {
+    pingSpeaker(true);
+  }
+}
+
+async function pingSpeaker(silent = false) {
+  if (!state.speaker) return;
+  try {
+    const res = await api(`/api/speakers/${state.speaker.id}/ping`, { method: "POST" });
+    state.speakerOnline = Boolean(res.online);
+    if (res.speaker) state.speaker = res.speaker;
+    renderSpeaker();
+    if (!silent) showToast(res.online ? `Boxa este online (${state.speaker.ip})` : "Boxa nu răspunde pe Wi-Fi.", !res.online);
+  } catch (err) {
+    if (!silent) showToast(err.message, true);
+  }
+}
+
+// --- CHAT EVENTS ---
+async function sendChatMessage(text) {
+  const msg = text.trim();
+  if (!msg) return;
+  $("chat-input").value = "";
+  state.messages.push({ role: "user", content: msg, actions: [] });
+  const pendingIdx = state.messages.length;
+  state.messages.push({ role: "assistant", content: "Cierra se gândește...", actions: [] });
+  renderChat();
+
+  try {
+    const res = await api("/api/chat/send", { method: "POST", body: JSON.stringify({ message: msg }) });
+    state.messages[pendingIdx - 1] = res.user_message;
+    state.messages[pendingIdx] = res.assistant_message;
+    if (res.devices) {
+      state.devices = res.devices;
+      renderDevices();
+    }
+    if (res.music_status) {
+      state.musicStatus = res.music_status;
+      renderMusicStatus();
+    }
+    renderChat();
+    if (res.tts_sent_to_speaker) {
+      showToast("Răspuns redat audio pe boxa Cierra.");
+    } else if (res.tts_error) {
+      showToast(`TTS: ${res.tts_error}`, true);
+    }
+  } catch (err) {
+    state.messages.splice(pendingIdx, 1);
+    renderChat();
+    showToast(err.message, true);
+  }
+}
+
+$("chat-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  sendChatMessage($("chat-input").value);
+});
+
+document.querySelectorAll("#quick-chips .chip").forEach((c) => {
+  c.addEventListener("click", () => sendChatMessage(c.dataset.prompt));
+});
+
+// Browser speech recognition (ro-RO) if available on phone
+const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+if (SpeechRec) {
+  const rec = new SpeechRec();
+  rec.lang = "ro-RO";
+  rec.interimResults = false;
+  $("mic-btn").addEventListener("click", () => {
+    $("mic-btn").classList.add("listening");
+    rec.start();
+  });
+  rec.onresult = (e) => {
+    const transcript = e.results[0]?.[0]?.transcript || "";
+    $("mic-btn").classList.remove("listening");
+    if (transcript) sendChatMessage(transcript);
+  };
+  rec.onerror = () => $("mic-btn").classList.remove("listening");
+  rec.onend = () => $("mic-btn").classList.remove("listening");
+} else {
+  $("mic-btn").addEventListener("click", () => showToast("Dictarea vocală depinde de browser/HTTPS.", true));
+}
+
+// --- YOUTUBE MUSIC EVENTS ---
+async function searchMusic(query) {
+  const q = query.trim();
+  if (!q) return;
+  $("music-query").value = q;
+  $("music-results").innerHTML = `<div class="empty-state">Caut pe YouTube Music...</div>`;
+  try {
+    const res = await api(`/api/music/search?q=${encodeURIComponent(q)}`);
+    const items = res.results || [];
+    if (!items.length) {
+      $("music-results").innerHTML = `<div class="empty-state">Nu am găsit melodii pentru „${q}”.</div>`;
+      return;
+    }
+    $("music-results").innerHTML = "";
+    for (const item of items) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "track-row";
+      btn.innerHTML = `
+        <img src="${item.thumbnail || ""}" alt="" loading="lazy" />
+        <div class="track-meta">
+          <div class="track-title"></div>
+          <div class="track-sub"></div>
+        </div>
+        <span class="track-dur">${item.duration || ""}</span>
+      `;
+      btn.querySelector(".track-title").textContent = item.title;
+      btn.querySelector(".track-sub").textContent = item.artist;
+      btn.addEventListener("click", () => playTrack(item));
+      $("music-results").appendChild(btn);
+    }
+  } catch (err) {
+    $("music-results").innerHTML = `<div class="empty-state">${err.message}</div>`;
+  }
+}
+
+async function playTrack(item) {
+  showToast(`Pornesc ${item.title} pe boxă...`);
+  try {
+    const res = await api("/api/music/play", { method: "POST", body: JSON.stringify(item) });
+    state.musicStatus = res.status;
+    renderMusicStatus();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function toggleMusicPause() {
+  const paused = state.musicStatus?.paused;
+  const res = await api(paused ? "/api/music/resume" : "/api/music/pause", { method: "POST" });
+  state.musicStatus = res.status;
+  renderMusicStatus();
+}
+
+async function stopMusic() {
+  const res = await api("/api/music/stop", { method: "POST" });
+  state.musicStatus = res.status;
+  renderMusicStatus();
+}
+
+$("music-search-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  searchMusic($("music-query").value);
+});
+document.querySelectorAll(".music-chip").forEach((c) => c.addEventListener("click", () => searchMusic(c.dataset.q)));
+$("now-toggle-btn").addEventListener("click", toggleMusicPause);
+$("mini-toggle").addEventListener("click", toggleMusicPause);
+$("now-stop-btn").addEventListener("click", stopMusic);
+$("mini-stop").addEventListener("click", stopMusic);
+
+// --- DEVICES EVENTS ---
+$("open-add-device").addEventListener("click", () => $("device-modal").classList.remove("hidden"));
+$("close-device-modal").addEventListener("click", () => $("device-modal").classList.add("hidden"));
+$("dev-name").addEventListener("input", (e) => {
+  $("dev-slug").placeholder = slugPreview(e.target.value);
+});
+
+$("add-device-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    const res = await api("/api/devices", {
+      method: "POST",
+      body: JSON.stringify({
+        name: $("dev-name").value.trim(),
+        device_type: $("dev-type").value,
+        slug: $("dev-slug").value.trim() || null,
+        mac_address: $("dev-mac").value.trim(),
+      }),
+    });
+    state.devices.push(res.device);
+    renderDevices();
+    $("add-device-form").reset();
+    $("device-modal").classList.add("hidden");
+    showToast(res.synced_to_speaker ? `Adăugat și sincronizat cu boxa (${res.device.slug}).` : `Adăugat (${res.device.slug}).`);
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
+
+async function toggleDevice(id) {
+  try {
+    const res = await api(`/api/devices/${id}/toggle`, { method: "POST", body: JSON.stringify({}) });
+    const idx = state.devices.findIndex((d) => d.id === id);
+    if (idx >= 0) state.devices[idx] = res.device;
+    renderDevices();
+    if (!res.sent) showToast("Stare salvată, dar boxa nu are IP activ.", true);
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function removeDevice(id, name) {
+  if (!confirm(`Ștergi dispozitivul „${name}”?`)) return;
+  try {
+    await api(`/api/devices/${id}`, { method: "DELETE" });
+    state.devices = state.devices.filter((d) => d.id !== id);
+    renderDevices();
+    showToast("Dispozitiv șters.");
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+// --- SPEAKER & SETTINGS EVENTS ---
+$("discover-btn").addEventListener("click", async () => {
+  const list = $("discovered-list");
+  list.classList.remove("hidden");
+  list.innerHTML = `<div class="muted">Scanez rețeaua Wi-Fi (UDP 4444)...</div>`;
+  try {
+    const res = await api("/api/speakers/discover");
+    const items = res.discovered || [];
+    if (!items.length) {
+      list.innerHTML = `<div class="muted">Nu am găsit nicio boxă Cierra pe Wi-Fi. Asigură-te că S3 e pornit pe aceeași rețea.</div>`;
+      return;
+    }
+    list.innerHTML = "";
+    for (const sp of items) {
+      const row = document.createElement("div");
+      row.className = "disc-item";
+      row.innerHTML = `
+        <div style="min-width:0">
+          <div style="font-size:0.84rem;font-weight:700">${sp.ip}</div>
+          <div class="tile-slug">${sp.uuid}</div>
+        </div>
+        <button class="btn primary compact" type="button">Alege</button>
+      `;
+      row.querySelector("button").addEventListener("click", () => {
+        $("link-uuid").value = sp.uuid;
+        $("link-ip").value = sp.ip;
+        showToast("UUID și IP completate — apasă Asociază.");
+      });
+      list.appendChild(row);
+    }
+  } catch (err) {
+    list.innerHTML = `<div class="muted">${err.message}</div>`;
+  }
+});
+
+$("link-speaker-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    const res = await api("/api/speakers/link", {
+      method: "POST",
+      body: JSON.stringify({
+        uuid: $("link-uuid").value.trim(),
+        name: $("link-name").value.trim() || "Boxa Cierra",
+        ip: $("link-ip").value.trim(),
+      }),
+    });
+    state.speaker = res.speaker;
+    renderSpeaker();
+    showToast("Boxa Cierra a fost asociată în cont!");
+    pingSpeaker(true);
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
+
+$("sp-ping-btn").addEventListener("click", () => pingSpeaker(false));
+
+$("sp-vol-slider").addEventListener("input", (e) => {
+  $("sp-vol-label").textContent = `${e.target.value}%`;
+});
+$("sp-vol-slider").addEventListener("change", async (e) => {
+  if (!state.speaker) return;
+  try {
+    const res = await api(`/api/speakers/${state.speaker.id}/volume`, {
+      method: "POST",
+      body: JSON.stringify({ volume: Number(e.target.value) }),
+    });
+    state.speaker = res.speaker;
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
+
+document.querySelectorAll(".tone-btn").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    if (!state.speaker) return;
+    try {
+      await api(`/api/speakers/${state.speaker.id}/tone`, {
+        method: "POST",
+        body: JSON.stringify({ tone: btn.dataset.tone }),
+      });
+      showToast(`Ton trimis: ${btn.textContent}`);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+});
+
+$("sp-unlink-btn").addEventListener("click", async () => {
+  if (!state.speaker || !confirm("Deconectezi această boxă din cont?")) return;
+  try {
+    await api(`/api/speakers/${state.speaker.id}`, { method: "DELETE" });
+    state.speaker = null;
+    state.speakerOnline = false;
+    renderSpeaker();
+    showToast("Boxă deconectată.");
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
+
+$("settings-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const payload = {
+    groq_model: $("set-groq-model").value,
+    tts_voice: $("set-tts-voice").value,
+    tts_enabled: $("set-tts-enabled").checked,
+  };
+  const keyVal = $("set-groq-key").value.trim();
+  if (keyVal) payload.groq_api_key = keyVal;
+  try {
+    const res = await api("/api/settings", { method: "PUT", body: JSON.stringify(payload) });
+    $("set-groq-key").value = "";
+    $("groq-key-status").textContent = res.has_groq_key ? `(activă: ${res.groq_key_preview})` : "(neconfigurată)";
+    showToast("Setări salvate!");
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
+
+// --- BOOTSTRAP ---
+async function enterApp() {
+  $("auth-view").classList.add("hidden");
+  $("app-view").classList.remove("hidden");
+  $("account-username").textContent = state.user.username;
+  switchTab("chat");
+  await refreshAll();
+
+  if (state.pollTimer) clearInterval(state.pollTimer);
+  state.pollTimer = setInterval(async () => {
+    if (!state.token) return;
+    try {
+      const mus = await api("/api/music/status");
+      state.musicStatus = mus.status;
+      renderMusicStatus();
+    } catch {}
+  }, 4000);
+}
+
+(async function init() {
+  if (!state.token) return;
+  try {
+    state.user = await api("/api/auth/me");
+    await enterApp();
+  } catch {
+    logoutLocal();
+  }
+})();

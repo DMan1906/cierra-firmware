@@ -1,0 +1,13 @@
+.git
+.pio
+.vscode
+.cache
+__pycache__
+*.pyc
+src
+tools
+stream_to_cierra.py
+platformio.ini
+requirements-pc.txt
+webapp/.env
+webapp/cierra.db
