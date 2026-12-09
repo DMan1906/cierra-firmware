@@ -11,7 +11,7 @@ import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 from fastapi import WebSocket
@@ -75,6 +75,8 @@ class SpeakerConnection:
     c6_online: bool = False
     tts_mono: bool = False
     adpcm: bool = False
+    fw_version: str = ""
+    c6_fw_version: str = ""
     buf_ms: int = 0
     buf_updated_at: float = 0.0
     connected_at: float = field(default_factory=time.time)
@@ -89,6 +91,8 @@ class SpeakerWsHub:
         self._lock = threading.Lock()
         self._conns: dict[str, SpeakerConnection] = {}
         self._discovered_nodes: dict[str, dict[str, dict[str, Any]]] = {}
+        self._ota_status: dict[str, dict[str, Any]] = {}
+        self._last_fw: dict[str, dict[str, str]] = {}
 
     def register(self, uuid_str: str, ws: WebSocket, loop: asyncio.AbstractEventLoop, ip: str = "") -> SpeakerConnection:
         key = uuid_str.strip().lower()
@@ -122,11 +126,20 @@ class SpeakerWsHub:
         c6_online: bool | None = None,
         tts_mono: bool | None = None,
         adpcm: bool | None = None,
+        fw_version: str | None = None,
+        c6_fw_version: str | None = None,
     ) -> None:
-        conn = self.get(uuid_str)
-        if not conn:
-            return
+        key = uuid_str.strip().lower()
+        conn = self.get(key)
         with self._lock:
+            if fw_version or c6_fw_version:
+                fw_rec = self._last_fw.setdefault(key, {"s3": "", "c6": ""})
+                if fw_version:
+                    fw_rec["s3"] = str(fw_version).strip()
+                if c6_fw_version:
+                    fw_rec["c6"] = str(c6_fw_version).strip()
+            if not conn:
+                return
             if ip:
                 conn.ip = ip
             if volume is not None:
@@ -137,6 +150,56 @@ class SpeakerWsHub:
                 conn.tts_mono = tts_mono
             if adpcm is not None:
                 conn.adpcm = adpcm
+            if fw_version:
+                conn.fw_version = str(fw_version).strip()
+            if c6_fw_version:
+                conn.c6_fw_version = str(c6_fw_version).strip()
+
+    def update_ota_status(
+        self,
+        uuid_str: str,
+        *,
+        target: str,
+        status: str,
+        pct: int = 0,
+        version: str = "",
+        msg: str = "",
+    ) -> None:
+        key = uuid_str.strip().lower()
+        with self._lock:
+            self._ota_status[key] = {
+                "target": (target or "s3").strip().lower(),
+                "status": (status or "").strip().lower(),
+                "pct": max(0, min(100, int(pct))),
+                "version": str(version or "").strip(),
+                "msg": str(msg or "").strip(),
+                "updated_at": time.time(),
+            }
+
+    def get_live_meta(self, uuid_str: str | None) -> dict[str, Any]:
+        if not uuid_str:
+            return {
+                "cloud_connected": False,
+                "c6_online": False,
+                "fw_version": "",
+                "c6_fw_version": "",
+                "ota_status": None,
+            }
+        key = uuid_str.strip().lower()
+        now = time.time()
+        with self._lock:
+            conn = self._conns.get(key)
+            fw_rec = self._last_fw.get(key) or {}
+            ota = self._ota_status.get(key)
+            if ota and (now - float(ota.get("updated_at") or 0)) > 180.0:
+                ota = None
+            return {
+                "cloud_connected": conn is not None,
+                "c6_online": bool(conn.c6_online) if conn else False,
+                "fw_version": (conn.fw_version if conn and conn.fw_version else fw_rec.get("s3", "")),
+                "c6_fw_version": (conn.c6_fw_version if conn and conn.c6_fw_version else fw_rec.get("c6", "")),
+                "ota_status": dict(ota) if ota else None,
+            }
 
     def update_buffer_ms(self, uuid_str: str, buf_ms: int) -> None:
         conn = self.get(uuid_str)
@@ -379,13 +442,24 @@ class AudioStreamManager:
         self._ffmpeg_proc: subprocess.Popen | None = None
         self._active_speaker: dict[str, Any] | None = None
         self._track: dict[str, Any] | None = None
+        self._queue: list[dict[str, Any]] = []
+        self._track_resolver: Callable[[str], dict[str, Any]] | None = None
         self._started_at: float = 0.0
         self._gain: float = 1.0
         self._last_error: str = ""
 
+    def set_track_resolver(self, resolver: Callable[[str], dict[str, Any]]) -> None:
+        self._track_resolver = resolver
+
     def set_gain(self, volume_percent: int) -> None:
         with self._lock:
             self._gain = max(0.0, min(1.5, volume_percent / 100.0))
+
+    def set_queue(self, tracks: list[dict[str, Any]], speaker: dict[str, Any] | None = None) -> None:
+        with self._lock:
+            self._queue = [dict(t) for t in tracks if t and t.get("video_id")]
+            if speaker is not None:
+                self._active_speaker = dict(speaker)
 
     def get_status(self) -> dict[str, Any]:
         with self._lock:
@@ -393,12 +467,15 @@ class AudioStreamManager:
             paused = self._pause_event.is_set()
             queued = (not running) and (self._pending_track is not None)
             active_track = self._track if running else (self._pending_track if queued else None)
+            next_track = dict(self._queue[0]) if self._queue else None
             return {
                 "playing": running and not paused,
                 "paused": running and paused,
                 "queued": queued,
                 "tts_speaking": self._tts_active.is_set(),
                 "track": active_track,
+                "queue_len": len(self._queue),
+                "next_track": next_track,
                 "elapsed_sec": int(time.time() - self._started_at) if running and self._started_at else 0,
                 "error": self._last_error,
             }
@@ -421,12 +498,14 @@ class AudioStreamManager:
             except OSError:
                 pass
 
-    def stop(self) -> None:
+    def stop(self, *, clear_queue: bool = True) -> None:
         self._stop_event.set()
         self._pause_event.clear()
         with self._lock:
             self._deferred_gen += 1
             self._pending_track = None
+            if clear_queue:
+                self._queue.clear()
             cancel_ev = self._tts_cancel
             proc = self._ffmpeg_proc
             self._ffmpeg_proc = None
@@ -457,14 +536,56 @@ class AudioStreamManager:
     def resume(self) -> None:
         self._pause_event.clear()
 
+    def play_next(self, speaker: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        """Advance to the next track in the playback queue (blocking resolve; run in thread from async code)."""
+        resolver = self._track_resolver
+        if resolver is None:
+            return None
+
+        while True:
+            with self._lock:
+                if not self._queue:
+                    return None
+                next_item = self._queue.pop(0)
+                sp = dict(speaker) if speaker is not None else (dict(self._active_speaker) if self._active_speaker else None)
+
+            if not speaker_is_reachable(sp):
+                return None
+
+            vid = str(next_item.get("video_id") or "").strip()
+            if not vid:
+                continue
+            try:
+                resolved = resolver(vid)
+                track_meta = {
+                    "video_id": vid,
+                    "title": next_item.get("title") or resolved.get("title") or "Melodie",
+                    "artist": next_item.get("artist") or resolved.get("artist") or "YouTube Music",
+                    "duration": next_item.get("duration") or resolved.get("duration") or "",
+                    "thumbnail": next_item.get("thumbnail") or resolved.get("thumbnail") or "",
+                }
+                self.play_url(
+                    sp,
+                    resolved["stream_url"],
+                    track_meta,
+                    http_headers=resolved.get("http_headers"),
+                    queue=None,  # Păstrează restul cozii
+                )
+                return track_meta
+            except Exception as exc:
+                with self._lock:
+                    self._last_error = f"Nu am putut reda următoarea piesă: {exc}"
+                continue
+
     def play_url(
         self,
         speaker: dict[str, Any],
         stream_url: str,
         track_info: dict[str, Any],
         http_headers: dict[str, str] | None = None,
+        queue: list[dict[str, Any]] | None = None,
     ) -> None:
-        self.stop()
+        self.stop(clear_queue=False)
         self._stop_event.clear()
         self._pause_event.clear()
         speaker_uuid = speaker.get("uuid", "")
@@ -473,6 +594,8 @@ class AudioStreamManager:
         with self._lock:
             self._active_speaker = dict(speaker)
             self._track = track_info
+            if queue is not None:
+                self._queue = [dict(t) for t in queue if t and t.get("video_id")]
             self._started_at = time.time()
             self._last_error = ""
             t = threading.Thread(
@@ -703,6 +826,7 @@ class AudioStreamManager:
                     proc.kill()
                 except Exception:
                     pass
+            should_autoplay = False
             with self._lock:
                 if self._ffmpeg_proc is proc:
                     self._ffmpeg_proc = None
@@ -710,6 +834,15 @@ class AudioStreamManager:
                     self._music_thread = None
                     self._track = None
                     self._started_at = 0.0
+                    if (
+                        total_sent > 0
+                        and not self._stop_event.is_set()
+                        and self._queue
+                        and self._track_resolver is not None
+                    ):
+                        should_autoplay = True
+            if should_autoplay:
+                threading.Thread(target=self.play_next, daemon=True, name="CierraAutoplayNext").start()
 
     def stream_tts_pcm(
         self,
@@ -808,13 +941,13 @@ class AudioStreamManager:
                             json.dumps({"action": "tts_end"}, separators=(",", ":")),
                             timeout=1.0,
                         )
-                        # Pe Cloud WS, ESP32-S3 pornește redarea TTS abia după tts_end (sau după 4s hold).
+                        # Pe Cloud WS, ESP32-S3 pornește redarea TTS abia după tts_end (sau după 6s hold).
                         # Așteptăm terminarea vorbirii înainte să reluăm sau să pornim muzica!
                         send_elapsed = time.monotonic() - send_started_at
-                        if send_elapsed < 4.0:
+                        if send_elapsed < 6.0:
                             wait_after = tts_duration_s + 0.45
                         else:
-                            wait_after = max(0.45, tts_duration_s - (send_elapsed - 4.0) + 0.45)
+                            wait_after = max(0.45, tts_duration_s - (send_elapsed - 6.0) + 0.45)
                         cancel_ev.wait(wait_after)
                     elif not cancel_ev.is_set():
                         # Pe LAN UDP redarea merge în timp real; așteptăm doar golirea cozii (~0.45s)
@@ -833,6 +966,7 @@ class AudioStreamManager:
                     on_complete_play["stream_url"],
                     on_complete_play["track"],
                     http_headers=on_complete_play.get("http_headers"),
+                    queue=on_complete_play.get("queue"),
                 )
 
         threading.Thread(target=_worker, daemon=True, name="CierraTtsStream").start()

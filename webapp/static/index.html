@@ -72,12 +72,16 @@
       <main id="tab-chat" class="tab-panel active">
         <div class="quick-chips" id="quick-chips">
           <button class="chip" data-prompt="Cum e vremea azi în București?">Vremea</button>
+          <button class="chip" data-prompt="Pune un timer de 5 minute">Timer 5 min</button>
           <button class="chip" data-prompt="Aprinde lampa">Aprinde lampa</button>
           <button class="chip" data-prompt="Stinge lampa">Stinge lampa</button>
           <button class="chip" data-prompt="Pune o piesă relaxantă">Pune muzică</button>
+          <button class="chip" data-prompt="Treci la următoarea piesă">Următoarea</button>
           <button class="chip" data-prompt="Dă volumul la 60%">Volum 60%</button>
           <button class="chip" data-prompt="Oprește muzica">Oprește muzica</button>
         </div>
+
+        <div id="timers-bar" class="timers-bar hidden"></div>
 
         <div id="chat-list" class="chat-list"></div>
 
@@ -123,6 +127,7 @@
           </div>
           <div class="now-controls">
             <button id="now-toggle-btn" class="icon-btn solid" type="button" aria-label="Play/Pauză">❚❚</button>
+            <button id="now-next-btn" class="icon-btn hidden" type="button" title="Următoarea piesă" aria-label="Următoarea">⏭</button>
             <button id="now-stop-btn" class="icon-btn danger" type="button" aria-label="Stop">■</button>
           </div>
         </div>
@@ -175,6 +180,20 @@
             <button id="sp-ping-btn" class="btn ghost compact" type="button">Ping</button>
           </div>
 
+          <div class="fw-meta-row" id="sp-fw-row">
+            <span>Firmware S3: <strong id="sp-fw-s3">—</strong></span>
+            <span>Hub C6: <strong id="sp-fw-c6">—</strong></span>
+          </div>
+
+          <div id="ota-update-box" class="ota-box hidden"></div>
+          <div id="ota-progress-box" class="ota-progress-box hidden">
+            <div class="slider-head">
+              <span id="ota-progress-label">Actualizare OTA...</span>
+              <strong id="ota-progress-pct">0%</strong>
+            </div>
+            <div class="ota-bar-track"><div id="ota-bar-fill" class="ota-bar-fill" style="width:0%"></div></div>
+          </div>
+
           <div class="slider-block">
             <div class="slider-head">
               <span>Volum boxă</span>
@@ -225,6 +244,34 @@
                 </label>
               </div>
               <button class="btn ghost full" type="submit">Asociază manual</button>
+            </form>
+
+            <hr style="border:0;border-top:1px solid var(--border);margin:16px 0" />
+            <h3 style="margin:0 0 6px">Publică update firmware OTA (.bin)</h3>
+            <p class="muted" style="margin-bottom:10px">Încarcă un fișier <code>firmware.bin</code> pentru Boxa S3 sau Hub-ul C6 (pregătit Zigbee/Matter/Thread). Update-ul se instalează abia după confirmarea ta.</p>
+            <form id="ota-upload-form">
+              <div class="two-col">
+                <label class="field">
+                  <span>Placă țintă</span>
+                  <select id="ota-up-target">
+                    <option value="s3">Boxa XIAO ESP32-S3</option>
+                    <option value="c6">Hub XIAO ESP32-C6</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Versiune nouă</span>
+                  <input id="ota-up-version" type="text" placeholder="ex. 1.2.0" required />
+                </label>
+              </div>
+              <label class="field">
+                <span>Note versiune (opțional)</span>
+                <input id="ota-up-notes" type="text" placeholder="ex. Suport Zigbee, îmbunătățiri audio" maxlength="200" />
+              </label>
+              <label class="field">
+                <span>Fișier binar (.bin)</span>
+                <input id="ota-up-file" type="file" accept=".bin" required />
+              </label>
+              <button id="ota-up-submit" class="btn ghost full" type="submit">Publică update OTA</button>
             </form>
           </div>
         </details>
@@ -279,6 +326,7 @@
           <div id="mini-artist" class="mini-artist">—</div>
         </div>
         <button id="mini-toggle" class="icon-btn" type="button" aria-label="Pauză/Play">❚❚</button>
+        <button id="mini-next" class="icon-btn hidden" type="button" title="Următoarea piesă" aria-label="Următoarea">⏭</button>
         <button id="mini-stop" class="icon-btn" type="button" aria-label="Stop">✕</button>
       </div>
 
@@ -304,7 +352,8 @@
           </svg>
           <span>Dispozitive</span>
         </button>
-        <button class="nav-item" data-tab="speaker" type="button">
+        <button class="nav-item" data-tab="speaker" type="button" style="position:relative">
+          <span id="nav-ota-dot" class="nav-ota-dot hidden"></span>
           <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2">
             <rect x="4" y="2" width="16" height="20" rx="2" />
             <circle cx="12" cy="14" r="4" />

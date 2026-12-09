@@ -1,0 +1,11 @@
+# Name,       Type, SubType,  Offset,   Size,     Flags
+# Dual 1.96 MB OTA slots + reserved Zigbee / Thread / Matter partitions for XIAO ESP32-C6 Hub (4 MB Flash)
+nvs,          data, nvs,      0x9000,   0x5000,
+otadata,      data, ota,      0xe000,   0x2000,
+app0,         app,  ota_0,    0x10000,  0x1E0000,
+app1,         app,  ota_1,    0x1F0000, 0x1E0000,
+zb_storage,   data, fat,      0x3D0000, 0x10000,
+zb_fct,       data, fat,      0x3E0000, 0x4000,
+fctry,        data, nvs,      0x3E4000, 0x6000,
+rcp_fw,       data, spiffs,   0x3EA000, 0x6000,
+coredump,     data, coredump, 0x3F0000, 0x10000,

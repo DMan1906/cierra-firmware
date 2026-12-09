@@ -1,6 +1,8 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <Update.h>
 #include <WiFiUdp.h>
 #include <WebServer.h>
 #include <DNSServer.h>
@@ -9,9 +11,13 @@
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
 #include <LittleFS.h>
+#include <esp_ota_ops.h>
+#include <SHA2Builder.h>
 #include <soc/ledc_struct.h>
 #include <math.h>
 #include <string.h>
+
+constexpr const char* FW_VERSION = "1.1.0";
 
 // --- CONFIGURARE IMPLICITĂ (folosită doar dacă NVS este gol; altfel se încarcă din NVS) ---
 const char* DEFAULT_WIFI_SSID   = ""; // Lasă gol ca să intre direct în Setup Mode (BLE + SoftAP) la prima pornire
@@ -105,6 +111,16 @@ enum ToneType { TONE_NONE, TONE_STARTUP_TEST, TONE_NOTIFY, TONE_ALERT };
 char deviceUuid[40]     = {0};
 char deviceShortId[8]   = {0};
 char pendingWavPath[64] = {0};
+char c6FwVersion[24]    = {0};
+
+struct PendingS3Ota {
+  bool   active = false;
+  String url;
+  String sha256;
+  String version;
+};
+PendingS3Ota pendingS3Ota;
+bool         otaAppMarkedValid = false;
 
 volatile ToneType pendingTone         = TONE_NONE;
 volatile bool     pendingWavFlag      = false;
@@ -115,7 +131,7 @@ volatile bool     isPlayingUdp        = false;
 volatile bool     setupModeActive     = false;
 volatile bool     requestReboot       = false;
 volatile bool     requestFactoryReset = false;
-volatile int32_t  volumePercent       = 100;
+volatile int32_t  volumePercent       = 80;
 volatile uint32_t pwmActualFreq       = 0;
 volatile uint32_t udpPacketsRx        = 0;
 volatile uint32_t udpBytesRx          = 0;
@@ -168,6 +184,21 @@ void loadConfigFromNvs() {
   cfg.cloudPort = prefs.getUShort("cport", DEFAULT_CLOUD_PORT);
   cfg.cloudTls  = prefs.getBool("ctls", DEFAULT_CLOUD_TLS);
   cfg.claimCode = prefs.getString("claim", "");
+  int32_t savedVol = prefs.getInt("vol", 80);
+  prefs.end();
+  if (savedVol < 0) savedVol = 0;
+  if (savedVol > 100) savedVol = 100;
+  volumePercent = savedVol;
+}
+
+void saveVolumeToNvs(int32_t vol) {
+  if (vol < 0) vol = 0;
+  if (vol > 100) vol = 100;
+  static int32_t lastSavedVol = -1;
+  if (vol == lastSavedVol) return;
+  lastSavedVol = vol;
+  prefs.begin("cierra", false);
+  prefs.putInt("vol", vol);
   prefs.end();
 }
 
@@ -1205,8 +1236,9 @@ void handleJsonCommand(const JsonDocument& doc, JsonDocument* ackOut = nullptr) 
     int state = doc["state"].is<int>() ? (int)doc["state"] : (int)(doc["val"] | 0);
     const char* dev = doc["device"] | "lampa";
     const char* ev  = doc["event"]  | "set";
+    const char* mac = doc["mac"]    | "";
     bool silent = doc["silent"] | false;
-    sendToC6("espnow_send", dev, state, ev);
+    sendToC6("espnow_send", dev, state, ev, mac);
     if (!silent) pendingTone = TONE_NOTIFY;
     if (ackOut) {
       (*ackOut)["device"] = dev;
@@ -1226,16 +1258,44 @@ void handleJsonCommand(const JsonDocument& doc, JsonDocument* ackOut = nullptr) 
       (*ackOut)["device"] = dev;
       (*ackOut)["mac"] = mac;
     }
+  } else if (strcmp(action, "ota_update") == 0) {
+    const char* target  = doc["target"]  | "s3";
+    const char* url     = doc["url"]     | "";
+    const char* sha256  = doc["sha256"]  | "";
+    const char* version = doc["version"] | "";
+    if (strcmp(target, "c6") == 0) {
+      JsonDocument otaDoc;
+      otaDoc["cmd"] = "ota_start";
+      otaDoc["ssid"] = cfg.wifiSsid;
+      otaDoc["pass"] = cfg.wifiPass;
+      otaDoc["url"] = url;
+      otaDoc["sha256"] = sha256;
+      otaDoc["version"] = version;
+      serializeJson(otaDoc, C6Serial);
+      C6Serial.println();
+      Serial.printf("[OTA] Comandă OTA transmisă pe UART către C6 Hub (v%s)\n", version);
+    } else {
+      pendingS3Ota.url     = String(url);
+      pendingS3Ota.sha256  = String(sha256);
+      pendingS3Ota.version = String(version);
+      pendingS3Ota.active  = true;
+      Serial.printf("[OTA] Update S3 programat (v%s): %s\n", version, url);
+    }
+    if (ackOut) {
+      (*ackOut)["target"] = target;
+      (*ackOut)["version"] = version;
+    }
   } else if (strcmp(action, "play_wav") == 0) {
     const char* file = doc["file"] | "/test.wav";
     strncpy(pendingWavPath, file, sizeof(pendingWavPath) - 1);
     pendingWavPath[sizeof(pendingWavPath) - 1] = '\0';
     pendingWavFlag = true;
   } else if (strcmp(action, "volume") == 0) {
-    int vol = doc["val"].is<int>() ? (int)doc["val"] : (int)(doc["volume"] | 100);
+    int vol = doc["val"].is<int>() ? (int)doc["val"] : (int)(doc["volume"] | 80);
     if (vol < 0) vol = 0;
     if (vol > 100) vol = 100;
     volumePercent = vol;
+    saveVolumeToNvs(vol);
     if (ackOut) (*ackOut)["volume"] = vol;
   } else if (strcmp(action, "setup_mode") == 0) {
     requestFactoryReset = true;
@@ -1247,6 +1307,8 @@ void handleJsonCommand(const JsonDocument& doc, JsonDocument* ackOut = nullptr) 
       (*ackOut)["c6_online"] = c6Online;
       (*ackOut)["volume"] = (int)volumePercent;
       (*ackOut)["playing"] = isPlayingUdp;
+      (*ackOut)["fw_version"] = FW_VERSION;
+      if (c6FwVersion[0] != '\0') (*ackOut)["c6_fw_version"] = c6FwVersion;
     }
   }
 }
@@ -1292,7 +1354,7 @@ void ensureMqttConnection() {
 }
 
 void pollC6Uart() {
-  static char lineBuf[256];
+  static char lineBuf[512];
   static size_t linePos = 0;
 
   while (C6Serial.available()) {
@@ -1306,9 +1368,14 @@ void pollC6Uart() {
       Serial.printf("[UART <- C6] %s\n", lineBuf);
       JsonDocument doc;
       if (!deserializeJson(doc, lineBuf)) {
+        c6Online = true;
         const char* event = doc["event"] | "";
-        if (strcmp(event, "boot_ok") == 0 || strcmp(event, "pong") == 0) c6Online = true;
-        else if (strcmp(event, "motion") == 0) pendingTone = TONE_ALERT;
+        const char* fw = doc["fw"] | "";
+        if (fw[0] != '\0') {
+          strncpy(c6FwVersion, fw, sizeof(c6FwVersion) - 1);
+          c6FwVersion[sizeof(c6FwVersion) - 1] = '\0';
+        }
+        if (strcmp(event, "motion") == 0) pendingTone = TONE_ALERT;
 
         if (mqtt.connected()) mqtt.publish("cierra/events", lineBuf);
         if (lastControllerIp != IPAddress(0, 0, 0, 0)) {
@@ -1453,10 +1520,18 @@ void pollCloudWebSocket() {
     hello["c6_online"] = c6Online;
     hello["tts_mono"] = true;
     hello["adpcm"] = true;
+    hello["fw_version"] = FW_VERSION;
+    if (c6FwVersion[0] != '\0') hello["c6_fw_version"] = c6FwVersion;
     if (!cfg.claimCode.isEmpty()) hello["claim_code"] = cfg.claimCode;
-    char out[320];
+    char out[384];
     serializeJson(hello, out, sizeof(out));
     wsSendText(out);
+
+    // Odată conectată curat la Cloud WebSocket, confirmăm imaginea OTA (anulează rollback-ul automat)
+    if (!otaAppMarkedValid) {
+      esp_ota_mark_app_valid_cancel_rollback();
+      otaAppMarkedValid = true;
+    }
     return;
   }
 
@@ -1545,6 +1620,160 @@ void pollCloudWebSocket() {
   }
 }
 
+// --- ACTUALIZARE FIRMWARE OTA HTTPS PENTRU XIAO ESP32-S3 (CU SHA-256 + ROLLBACK AUTOMAT) ---
+void sendS3OtaStatus(const char* status, int pct, const char* msg = nullptr, const char* ver = nullptr) {
+  JsonDocument doc;
+  doc["type"] = "ota_status";
+  doc["target"] = "s3";
+  doc["status"] = status;
+  doc["pct"] = pct;
+  doc["fw"] = FW_VERSION;
+  if (ver && ver[0] != '\0') doc["version"] = ver;
+  if (msg && msg[0] != '\0') doc["msg"] = msg;
+  char out[320];
+  serializeJson(doc, out, sizeof(out));
+  wsSendText(out);
+  Serial.printf("[S3 OTA] status=%s pct=%d msg=%s\n", status, pct, msg ? msg : "");
+}
+
+void performS3Ota() {
+  String url     = pendingS3Ota.url;
+  String shaExp  = pendingS3Ota.sha256;
+  String version = pendingS3Ota.version;
+  pendingS3Ota.active = false;
+  shaExp.toLowerCase();
+
+  if (url.isEmpty()) {
+    sendS3OtaStatus("error", 0, "URL firmware lipsă.", version.c_str());
+    return;
+  }
+
+  flushAudioBuffersNow();
+  if (audioTimer) timerStop(audioTimer);
+  sendS3OtaStatus("downloading", 5, "Descărcare firmware S3...", version.c_str());
+
+  auto failAndResume = [&](const char* msg) {
+    Update.abort();
+    if (audioTimer) timerStart(audioTimer);
+    sendS3OtaStatus("error", 0, msg, version.c_str());
+  };
+
+  HTTPClient http;
+  WiFiClientSecure tlsClient;
+  WiFiClient plainClient;
+  bool isHttps = url.startsWith("https://");
+  bool began = false;
+
+  if (isHttps) {
+    tlsClient.setInsecure();
+    tlsClient.setTimeout(15000);
+    began = http.begin(tlsClient, url);
+  } else {
+    plainClient.setTimeout(15000);
+    began = http.begin(plainClient, url);
+  }
+
+  if (!began) {
+    failAndResume("URL update S3 invalid.");
+    return;
+  }
+
+  http.setTimeout(15000);
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  int httpCode = http.GET();
+  if (httpCode != HTTP_CODE_OK) {
+    String err = String("Serverul a răspuns HTTP ") + httpCode;
+    http.end();
+    failAndResume(err.c_str());
+    return;
+  }
+
+  int contentLen = http.getSize();
+  if (contentLen <= 65536) {
+    http.end();
+    failAndResume("Fișier firmware S3 invalid sau prea mic.");
+    return;
+  }
+
+  if (!Update.begin((size_t)contentLen, U_FLASH)) {
+    String err = String("Update.begin eșuat: ") + Update.errorString();
+    http.end();
+    failAndResume(err.c_str());
+    return;
+  }
+
+  uint8_t* buf = (uint8_t*)malloc(2048);
+  if (!buf) {
+    http.end();
+    failAndResume("Memorie insuficientă pentru OTA.");
+    return;
+  }
+
+  SHA256Builder sha;
+  sha.begin();
+
+  WiFiClient* stream = http.getStreamPtr();
+  size_t written = 0;
+  int lastPct = 5;
+  uint32_t lastDataMs = millis();
+
+  while (written < (size_t)contentLen) {
+    int avail = stream->available();
+    if (avail > 0) {
+      size_t toRead = ((size_t)avail > 2048) ? 2048 : (size_t)avail;
+      size_t rem = (size_t)contentLen - written;
+      if (toRead > rem) toRead = rem;
+      int n = stream->readBytes(buf, toRead);
+      if (n > 0) {
+        lastDataMs = millis();
+        if (Update.write(buf, (size_t)n) != (size_t)n) {
+          free(buf);
+          http.end();
+          failAndResume("Eroare scriere Flash pe S3.");
+          return;
+        }
+        sha.add(buf, (size_t)n);
+        written += (size_t)n;
+        int pct = 5 + (int)((written * 90ULL) / (size_t)contentLen);
+        if (pct >= lastPct + 10 || written == (size_t)contentLen) {
+          lastPct = pct;
+          sendS3OtaStatus("downloading", pct, "Instalare firmware S3...", version.c_str());
+        }
+      }
+    } else {
+      if (!http.connected() || (millis() - lastDataMs) > 15000) {
+        free(buf);
+        http.end();
+        failAndResume("Descărcare întreruptă (timeout).");
+        return;
+      }
+      vTaskDelay(pdMS_TO_TICKS(5));
+    }
+  }
+
+  free(buf);
+  http.end();
+
+  sha.calculate();
+  String shaHex = sha.toString();
+  shaHex.toLowerCase();
+
+  if (!shaExp.isEmpty() && shaExp != shaHex) {
+    failAndResume("Verificare SHA-256 eșuată (fișier corupt).");
+    return;
+  }
+
+  if (!Update.end(true)) {
+    String err = String("Finalizare OTA S3 eșuată: ") + Update.errorString();
+    failAndResume(err.c_str());
+    return;
+  }
+
+  sendS3OtaStatus("rebooting", 100, "Boxa S3 actualizată! Repornire...", version.c_str());
+  vTaskDelay(pdMS_TO_TICKS(450));
+  ESP.restart();
+}
+
 // --- CORE 0: TASK REȚEA NORMAL (Wi-Fi + Cloud WSS + MQTT + UDP + UART C6) ---
 void netTask(void* pvParameters) {
   WiFi.mode(WIFI_STA);
@@ -1570,13 +1799,17 @@ void netTask(void* pvParameters) {
         everConnected = true;
         Serial.printf("\n[WIFI] Conectat! IP=%s | UDP Audio=%u | UDP Cmd=%u\n",
                       WiFi.localIP().toString().c_str(), UDP_AUDIO_PORT, UDP_CMD_PORT);
-        Serial.printf("[CIERRA] Device UUID: %s\n", deviceUuid);
+        Serial.printf("[CIERRA] Device UUID: %s | FW: v%s\n", deviceUuid, FW_VERSION);
         udpAudio.begin(UDP_AUDIO_PORT);
         udpCmd.begin(UDP_CMD_PORT);
+        sendToC6("ping", "c6", 1);
       }
       pollUdpAudio();
       pollUdpCommands();
       pollCloudWebSocket();
+      if (pendingS3Ota.active) {
+        performS3Ota();
+      }
       ensureMqttConnection();
       mqtt.loop();
     } else {
@@ -1586,6 +1819,14 @@ void netTask(void* pvParameters) {
         Serial.println("[WIFI] Deconectat, reconectare...");
       }
       if (!everConnected && (millis() - connectStartMs >= WIFI_FAIL_SETUP_MS)) {
+        // Dacă rulează un firmware OTA nou neverificat, revenim automat la versiunea anterioară fără să ștergem Wi-Fi!
+        esp_ota_img_states_t otaState = ESP_OTA_IMG_UNDEFINED;
+        const esp_partition_t* running = esp_ota_get_running_partition();
+        if (running && esp_ota_get_state_partition(running, &otaState) == ESP_OK &&
+            otaState == ESP_OTA_IMG_PENDING_VERIFY) {
+          Serial.println("\n[OTA] Firmware nou nu a putut intra pe Wi-Fi -> ROLLBACK AUTOMAT la versiunea anterioară!");
+          esp_ota_mark_app_invalid_rollback_and_reboot();
+        }
         Serial.println("\n[WIFI] Conectare eșuată după 25s -> trecere automată în Setup Mode (BLE + SoftAP)!");
         requestFactoryReset = true;
         vTaskDelay(pdMS_TO_TICKS(1000));
@@ -1637,11 +1878,13 @@ void pollUsbSerial() {
       int32_t next = volumePercent + 10;
       if (next > 100) next = 100;
       volumePercent = next;
+      saveVolumeToNvs(next);
       Serial.printf("[AUDIO] Volum: %ld%%\n", (long)volumePercent);
     } else if (c == '-') {
       int32_t next = volumePercent - 10;
       if (next < 0) next = 0;
       volumePercent = next;
+      saveVolumeToNvs(next);
       Serial.printf("[AUDIO] Volum: %ld%%\n", (long)volumePercent);
     } else if (c == 's' || c == 'S') printStatus();
     else if (c == 'h' || c == '?') {
@@ -1698,8 +1941,8 @@ void setup() {
   if (cfg.wifiSsid.isEmpty()) {
     startSetupMode();
   } else {
-    // Mod normal: BLE NU este pornit deloc -> 100% RAM și radio 2.4 GHz pentru Wi-Fi + Audio
-    xTaskCreatePinnedToCore(netTask, "NetBridge", 10240, nullptr, 2, nullptr, 0);
+    // Mod normal: BLE NU este pornit deloc -> 100% RAM și radio 2.4 GHz pentru Wi-Fi + Audio + OTA
+    xTaskCreatePinnedToCore(netTask, "NetBridge", 14336, nullptr, 2, nullptr, 0);
   }
 }
 

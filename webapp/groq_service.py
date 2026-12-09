@@ -16,6 +16,7 @@ import httpx
 import cierra_bridge
 import database
 import music_service
+import timer_service
 
 try:
     from zoneinfo import ZoneInfo
@@ -24,6 +25,8 @@ except Exception:
 
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models"
+GROQ_TRANSCRIBE_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+WHISPER_MODEL = "whisper-large-v3-turbo"
 
 # Browser-like User-Agent prevents Cloudflare error 1010 on datacenter/VPS IPs (Dokploy)
 GROQ_USER_AGENT = "Mozilla/5.0 (compatible; CierraSmartSpeaker/1.0; +https://api.groq.com)"
@@ -233,14 +236,14 @@ TOOLS = [
             "name": "control_playback",
             "description": (
                 "Controlează complet redarea audio și volumul boxei Cierra: pauză, reluare, oprire muzică, "
-                "setare volum exact (0-100), volum mai tare, volum mai încet, mut sau revenire din mut."
+                "următoarea piesă (next), setare volum exact (0-100), volum mai tare, volum mai încet, mut sau revenire din mut."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["pause", "resume", "stop", "volume", "volume_up", "volume_down", "mute", "unmute"],
+                        "enum": ["pause", "resume", "stop", "next", "volume", "volume_up", "volume_down", "mute", "unmute"],
                         "description": "Acțiunea de control audio/volum.",
                     },
                     "volume": {
@@ -251,6 +254,76 @@ TOOLS = [
                     },
                 },
                 "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "set_timer_or_schedule",
+            "description": (
+                "Programează un timer vocal, o alarmă la o oră fixă, un sleep timer pentru muzică sau o comandă amânată "
+                "pentru un dispozitiv (ex: 'pune un timer de 5 minute pentru paste', 'trezește-mă la 07:30', "
+                "'stinge lampa peste 20 de minute', 'oprește muzica peste 30 de minute')."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": ["timer", "device", "music_stop"],
+                        "description": "'timer' pentru timer/alarmă vocală, 'device' pentru aprindere/stingere amânată, 'music_stop' pentru sleep timer muzică.",
+                    },
+                    "delay_seconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 86400,
+                        "description": "Peste câte secunde să se declanșeze (ex: 5 minute = 300). Folosește fie delay_seconds, fie at_time.",
+                    },
+                    "at_time": {
+                        "type": "string",
+                        "description": "Ora exactă în format HH:MM (ora României, ex: '07:30' sau '22:00').",
+                    },
+                    "label": {
+                        "type": "string",
+                        "description": "Descriere scurtă a timerului sau alarmei (ex: 'Paste', 'Alarmă dimineață', 'Sleep timer').",
+                    },
+                    "device_name_or_slug": {
+                        "type": "string",
+                        "description": "Doar pentru kind='device': numele/slug-ul dispozitivului sau 'all'.",
+                    },
+                    "device_state": {
+                        "type": "integer",
+                        "enum": [0, 1],
+                        "description": "Doar pentru kind='device': 1 pentru aprins, 0 pentru stins.",
+                    },
+                },
+                "required": ["kind"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_timers",
+            "description": "Listează toate timerele, alarmele și programările active ale utilizatorului cu timpul rămas.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "cancel_timer",
+            "description": "Anulează un timer/alarmă după ID sau etichetă, ori toate timerele folosind 'all'.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "timer_id_or_label": {
+                        "type": "string",
+                        "description": "ID-ul sau eticheta timerului, sau 'all' pentru a anula toate timerele.",
+                    }
+                },
+                "required": ["timer_id_or_label"],
             },
         },
     },
@@ -715,7 +788,11 @@ def _match_user_device(user_id: int | str, target_q: str) -> dict[str, Any] | No
     return None
 
 
-def _build_system_prompt(speaker: dict[str, Any] | None, devices: list[dict[str, Any]]) -> str:
+def _build_system_prompt(
+    speaker: dict[str, Any] | None,
+    devices: list[dict[str, Any]],
+    active_timers: list[dict[str, Any]] | None = None,
+) -> str:
     m_status = cierra_bridge.audio_manager.get_status()
     if speaker:
         online_txt = "ONLINE" if cierra_bridge.speaker_is_reachable(speaker) else "OFFLINE"
@@ -726,8 +803,9 @@ def _build_system_prompt(speaker: dict[str, Any] | None, devices: list[dict[str,
         sp_desc = "Utilizatorul nu a conectat încă o boxă Cierra."
 
     track = m_status.get("track")
+    q_len = int(m_status.get("queue_len") or 0)
     if m_status.get("playing") and track:
-        music_desc = f"Muzică în redare acum: '{track.get('title', '')}' - {track.get('artist', '')}."
+        music_desc = f"Muzică în redare acum: '{track.get('title', '')}' - {track.get('artist', '')} (în coadă: {q_len} piese)."
     elif m_status.get("paused") and track:
         music_desc = f"Muzică pe pauză: '{track.get('title', '')}' - {track.get('artist', '')}."
     else:
@@ -741,20 +819,32 @@ def _build_system_prompt(speaker: dict[str, Any] | None, devices: list[dict[str,
     else:
         dev_lines = "(Niciun dispozitiv anexă înregistrat încă.)"
 
+    if active_timers:
+        timer_lines = "\n".join(
+            f"- [{t['id']}] {t['label']} ({t['kind']}, la {t['fire_at_str']}, rămase {t['remaining_sec']}s)"
+            for t in active_timers
+        )
+    else:
+        timer_lines = "(Niciun timer activ.)"
+
     return (
         "Ești Cierra, asistenta vocală inteligentă a unei boxe smart home, prietenoasă și capabilă atât să controleze "
-        "casa inteligentă și audio-ul, cât și să răspundă la orice întrebare de cultură generală, vreme, oră sau informații.\n"
+        "casa inteligentă, muzica și timerele, cât și să răspundă la orice întrebare de cultură generală, vreme, oră sau informații.\n"
         "Răspunde întotdeauna în limba română, natural, clar și concis (1-3 propoziții scurte, potrivite pentru citire TTS).\n"
         "Nu folosi markdown, simboluri speciale, liste cu buline sau emoji în răspunsul final, fiindcă răspunsul este citit cu voce tare pe boxă.\n\n"
         f"{sp_desc}\n"
         f"{music_desc}\n"
         "Dispozitive anexe înregistrate în cont (controlate de boxă prin ESP-NOW):\n"
-        f"{dev_lines}\n\n"
+        f"{dev_lines}\n"
+        "Timere / programări active:\n"
+        f"{timer_lines}\n\n"
         "Reguli:\n"
         "- Pentru muzică ('pune o piesă de la X', 'redă melodia Y'), apelează play_youtube_music(query) și confirmă scurt "
         "(ex: 'Sigur, pun acum piesa X de la Y.'); muzica va porni automat imediat ce termini de vorbit.\n"
-        "- Pentru volum/sunet ('dă mai tare', 'mai încet', 'volum 50', 'pune pe mut', 'pauză', 'oprește muzica', 'continuă'), "
+        "- Pentru volum/sunet/redare ('dă mai tare', 'mai încet', 'volum 50', 'mut', 'pauză', 'oprește muzica', 'continuă', 'următoarea piesă' / 'next'), "
         "apelează control_playback.\n"
+        "- Pentru timere, alarme și acțiuni amânate ('pune un timer de 5 minute', 'trezește-mă la 7:30', 'stinge lampa peste 20 de minute', "
+        "'oprește muzica peste o oră', 'anulează timerul'), apelează set_timer_or_schedule / list_timers / cancel_timer.\n"
         "- Pentru dispozitive ('aprinde lampa', 'stinge lumina', 'stinge toate dispozitivele'), apelează control_device "
         "(folosește 'all' pentru toate). Dacă utilizatorul spune generic 'lumina' și există o singură lampă, folosește acea lampă.\n"
         "- Pentru întrebări despre vreme, apelează OBLIGATORIU get_weather (nu inventa temperaturi!).\n"
@@ -810,9 +900,17 @@ async def _execute_tool(
             return err, {"type": "device", "label": f"Negăsit: {target_q}", "ok": False}
 
         database.update_device(user_id, device["id"], state=state)
+        relay_payload: dict[str, Any] = {
+            "action": "relay",
+            "device": device["slug"],
+            "state": state,
+            "silent": True,
+        }
+        if device.get("mac_address"):
+            relay_payload["mac"] = str(device["mac_address"]).strip().upper()
         cmd_res = cierra_bridge.send_speaker_command(
             speaker,
-            {"action": "relay", "device": device["slug"], "state": state, "silent": True},
+            relay_payload,
             wait_ack=True,
         )
         ok_send = bool(cmd_res.get("sent"))
@@ -861,7 +959,7 @@ async def _execute_tool(
             return err, {"type": "music", "label": "Boxă offline", "ok": False}
 
         try:
-            songs = await asyncio.to_thread(music_service.search_youtube_music, query, 5)
+            songs = await asyncio.to_thread(music_service.search_youtube_music, query, 6)
         except Exception as exc:
             err = {"ok": False, "error": f"Căutarea YouTube Music a eșuat: {exc}"}
             return err, {"type": "music", "label": "Eroare căutare", "ok": False}
@@ -872,11 +970,13 @@ async def _execute_tool(
 
         resolved = None
         top = songs[0]
+        picked_idx = 0
         last_exc: Exception | None = None
-        for cand in songs[:2]:
+        for idx, cand in enumerate(songs[:2]):
             try:
                 resolved = await asyncio.to_thread(music_service.resolve_audio_stream_url, cand["video_id"])
                 top = cand
+                picked_idx = idx
                 break
             except Exception as exc:
                 last_exc = exc
@@ -892,12 +992,14 @@ async def _execute_tool(
             "duration": top["duration"],
             "thumbnail": top["thumbnail"] or resolved["thumbnail"],
         }
+        queue_tracks = [s for i, s in enumerate(songs) if i != picked_idx]
         # NU pornim muzica imediat — o programăm să pornească curat DUPĂ ce TTS-ul termină de vorbit!
         context["deferred_music"] = {
             "speaker": dict(speaker) if speaker else None,
             "stream_url": resolved["stream_url"],
             "track": track_meta,
             "http_headers": resolved.get("http_headers"),
+            "queue": queue_tracks,
         }
         res = {
             "ok": True,
@@ -905,6 +1007,7 @@ async def _execute_tool(
             "playing": f"{top['title']} - {top['artist']}",
             "title": top["title"],
             "artist": top["artist"],
+            "queued_next_count": len(queue_tracks),
         }
         badge = {"type": "music", "label": f"Redă: {top['title']}", "ok": True}
         return res, badge
@@ -921,6 +1024,17 @@ async def _execute_tool(
             context["deferred_music"] = None
             cierra_bridge.audio_manager.stop()
             return {"ok": True, "action": "stop"}, {"type": "playback", "label": "Muzică oprită", "ok": True}
+        if action == "next":
+            nxt = await asyncio.to_thread(cierra_bridge.audio_manager.play_next, speaker)
+            if not nxt:
+                return (
+                    {"ok": False, "error": "Nu mai există piese în coada de redare."},
+                    {"type": "playback", "label": "Coadă goală", "ok": False},
+                )
+            return (
+                {"ok": True, "action": "next", "playing": f"{nxt['title']} - {nxt['artist']}"},
+                {"type": "music", "label": f"Următoarea: {nxt['title']}", "ok": True},
+            )
 
         cur_vol = int((speaker or {}).get("volume", 70))
         if action == "volume":
@@ -943,6 +1057,85 @@ async def _execute_tool(
         cierra_bridge.audio_manager.set_gain(vol)
         label = "Boxă pe mut" if vol == 0 else f"Volum {vol}%"
         return {"ok": True, "action": action, "volume": vol}, {"type": "volume", "label": label, "ok": True}
+
+    if name == "set_timer_or_schedule":
+        kind = str(arguments.get("kind") or "timer").strip()
+        at_time = str(arguments.get("at_time") or "").strip()
+        raw_delay = arguments.get("delay_seconds")
+        try:
+            if at_time:
+                delay_sec, _hhmm = timer_service.timer_manager.compute_delay_from_clock(at_time)
+            elif raw_delay is not None:
+                delay_sec = max(1, int(raw_delay))
+            else:
+                return {"ok": False, "error": "Specifică durata (delay_seconds) sau ora (at_time)."}, {"type": "timer", "label": "Timer invalid", "ok": False}
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}, {"type": "timer", "label": "Oră invalidă", "ok": False}
+
+        dev_id = ""
+        dev_slug = ""
+        dev_name = ""
+        dev_mac = ""
+        dev_state = 1 if int(arguments.get("device_state", 0) or 0) else 0
+        default_label = "Timer"
+
+        if kind == "device":
+            target_q = str(arguments.get("device_name_or_slug") or "lampa").strip()
+            norm_q = _strip_diacritics(target_q).lower()
+            if norm_q in ("all", "toate", "toate dispozitivele", "tot"):
+                dev_slug = "all"
+                dev_name = "toate dispozitivele"
+            else:
+                dev = _match_user_device(user_id, target_q)
+                if not dev:
+                    return (
+                        {"ok": False, "error": f"Nu există dispozitivul '{target_q}' în cont."},
+                        {"type": "timer", "label": f"Negăsit: {target_q}", "ok": False},
+                    )
+                dev_id = str(dev["id"])
+                dev_slug = dev["slug"]
+                dev_name = dev["name"]
+                dev_mac = str(dev.get("mac_address") or "").strip().upper()
+            default_label = f"{'Aprinde' if dev_state else 'Stinge'} {dev_name}"
+        elif kind == "music_stop":
+            default_label = "Oprire muzică"
+
+        label = str(arguments.get("label") or "").strip() or default_label
+        created = timer_service.timer_manager.schedule(
+            user_id,
+            kind=kind,
+            delay_seconds=delay_sec,
+            label=label,
+            device_id=dev_id,
+            device_slug=dev_slug,
+            device_name=dev_name,
+            device_mac=dev_mac,
+            device_state=dev_state,
+        )
+        return (
+            {"ok": True, "timer": created},
+            {"type": "timer", "label": f"⏱ {label} ({created['fire_at_str']})", "ok": True},
+        )
+
+    if name == "list_timers":
+        items = timer_service.timer_manager.list_for_user(user_id)
+        return (
+            {"ok": True, "timers": items, "count": len(items)},
+            {"type": "timer", "label": f"{len(items)} timere active", "ok": True},
+        )
+
+    if name == "cancel_timer":
+        q = str(arguments.get("timer_id_or_label") or "all").strip()
+        cancelled = timer_service.timer_manager.cancel(user_id, q)
+        if not cancelled:
+            return (
+                {"ok": False, "error": "Nu am găsit niciun timer activ care să corespundă."},
+                {"type": "timer", "label": "Niciun timer anulat", "ok": False},
+            )
+        return (
+            {"ok": True, "cancelled_count": len(cancelled), "cancelled": cancelled},
+            {"type": "timer", "label": f"Anulate: {len(cancelled)} timere", "ok": True},
+        )
 
     if name == "play_speaker_sound":
         sound = str(arguments.get("sound", "notify"))
@@ -1027,9 +1220,12 @@ async def run_groq_chat(
 
     active_model = (settings.get("groq_model") or "").strip() or DEFAULT_GROQ_MODEL
     devices = database.list_devices(user_id)
+    active_timers = timer_service.timer_manager.list_for_user(user_id)
     history = database.list_chat_messages(user_id, limit=10)
 
-    messages: list[dict[str, Any]] = [{"role": "system", "content": _build_system_prompt(speaker, devices)}]
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": _build_system_prompt(speaker, devices, active_timers)}
+    ]
     for msg in history:
         content = str(msg.get("content") or "").strip()
         if msg["role"] in ("user", "assistant") and content:
@@ -1174,3 +1370,49 @@ async def run_groq_chat(
                 )
 
     return "Am executat comenzile solicitate.", ui_actions, active_model, tool_context.get("deferred_music")
+
+
+async def transcribe_audio_groq(
+    api_key: str,
+    audio_bytes: bytes,
+    *,
+    filename: str = "voice.webm",
+    content_type: str = "audio/webm",
+    language: str = "ro",
+) -> str:
+    """Transcribe recorded voice audio using Groq's free whisper-large-v3-turbo model."""
+    clean_key = sanitize_api_key(api_key)
+    if not clean_key:
+        raise GroqApiError(400, "Configurează mai întâi cheia GROQ_API_KEY în tab-ul Boxă -> Setări AI.")
+    if not audio_bytes or len(audio_bytes) < 512:
+        raise GroqApiError(400, "Înregistrarea audio este prea scurtă.")
+
+    headers = {
+        "Authorization": f"Bearer {clean_key}",
+        "User-Agent": GROQ_USER_AGENT,
+    }
+    files = {"file": (filename or "voice.webm", audio_bytes, content_type or "audio/webm")}
+    data = {
+        "model": WHISPER_MODEL,
+        "language": language,
+        "response_format": "json",
+        "temperature": "0",
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=25.0) as client:
+            resp = await client.post(GROQ_TRANSCRIBE_URL, headers=headers, files=files, data=data)
+    except httpx.RequestError as exc:
+        raise GroqApiError(502, f"Nu am putut contacta Groq Whisper: {exc}") from exc
+
+    if resp.status_code == 401:
+        raise GroqApiError(401, "Cheia Groq API este invalidă sau expirată.")
+    if resp.status_code >= 400:
+        _code, msg = _extract_groq_error(resp)
+        raise GroqApiError(resp.status_code if resp.status_code in (400, 429) else 502, f"Eroare Whisper: {msg}")
+
+    try:
+        text = str(resp.json().get("text") or "").strip()
+    except Exception:
+        text = ""
+    return text

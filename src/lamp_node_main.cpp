@@ -10,21 +10,24 @@
 #include <ctype.h>
 
 // --- CONFIGURARE NOD ANEXĂ (Lampă inteligentă XIAO ESP32-C6) ---
+constexpr const char* FW_VERSION          = "1.1.0";
 // Slug implicit înainte de asocierea din aplicația Cierra (se salvează automat în NVS la pairing)
 constexpr const char* DEFAULT_DEVICE_SLUG = "lampa";
 
 // Dacă modulul tău releu se aprinde pe LOW (active-LOW), schimbă pe true
 constexpr bool RELAY_ACTIVE_LOW = false;
 
-constexpr int PIN_RF_PWR   = 3;   // LOW = activează switch RF
-constexpr int PIN_RF_ANT   = 14;  // LOW = antenă ceramică internă | HIGH = U.FL externă
-constexpr int PIN_RELAY    = D0;  // D0 (GPIO0) -> pin semnal releu lampă
-constexpr int PIN_LED      = 15;  // LED intern XIAO ESP32-C6 (active-LOW)
-constexpr int PIN_BOOT_BTN = 9;   // Buton BOOT pe XIAO ESP32-C6 (active-LOW, 3s = reset pairing)
+constexpr int PIN_RF_PWR     = 3;   // LOW = activează switch RF
+constexpr int PIN_RF_ANT     = 14;  // LOW = antenă ceramică internă | HIGH = U.FL externă
+constexpr int PIN_RELAY      = D0;  // D0 (GPIO0) -> pin semnal releu lampă
+constexpr int PIN_MANUAL_BTN = D1;  // D1 (GPIO1) -> buton fizic opțional (către GND, active-LOW)
+constexpr int PIN_LED        = 15;  // LED intern XIAO ESP32-C6 (active-LOW)
+constexpr int PIN_BOOT_BTN   = 9;   // Buton BOOT pe XIAO ESP32-C6 (scurt = toggle, 3s = reset pairing)
 
 constexpr uint8_t  ESPNOW_CHANNEL       = 1;
 constexpr uint32_t ANNOUNCE_INTERVAL_MS = 3000;
 constexpr uint32_t RESET_HOLD_MS        = 3000;
+constexpr uint32_t BTN_DEBOUNCE_MS      = 45;
 
 uint8_t broadcastMac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
@@ -101,22 +104,33 @@ void blinkLedOnly(int times, uint32_t onMs = 90, uint32_t offMs = 90) {
   digitalWrite(PIN_LED, lampState ? LOW : HIGH);
 }
 
-void sendPacketToHub(const char* event, int32_t value) {
+void sendPacketToHub(const char* event, int32_t value, int repeats = 1) {
   CierraPacket resp = {};
   strncpy(resp.device, deviceSlug, sizeof(resp.device) - 1);
   strncpy(resp.event, event, sizeof(resp.event) - 1);
   resp.value = value;
-  esp_now_send(broadcastMac, (uint8_t*)&resp, sizeof(resp));
+  for (int i = 0; i < repeats; i++) {
+    esp_now_send(broadcastMac, (uint8_t*)&resp, sizeof(resp));
+    if (i + 1 < repeats) delay(15);
+  }
   Serial.printf("[LAMP -> HUB] device=%s event=%s val=%ld\n",
                 deviceSlug, event, (long)value);
 }
 
-void sendStateToHub() {
-  sendPacketToHub("state", lampState ? 1 : 0);
+void sendStateToHub(int repeats = 2) {
+  sendPacketToHub("state", lampState ? 1 : 0, repeats);
 }
 
 void sendAnnounceToHub() {
-  sendPacketToHub("announce", lampState ? 1 : 0);
+  sendPacketToHub("announce", lampState ? 1 : 0, 1);
+}
+
+void toggleLampManual(const char* source) {
+  lampState = !lampState;
+  applyLampOutputs(lampState);
+  Serial.printf("[LAMP] Comutare manuală (%s) -> %s\n",
+                source, lampState ? "ON (APRINS)" : "OFF (STINS)");
+  sendStateToHub(2);
 }
 
 void resetPairingMode() {
@@ -152,9 +166,9 @@ void handleIncomingPacket(const CierraPacket& pkt) {
     saveConfigToNvs(nextSlug, true);
     Serial.printf("[LAMP] Asociată cu succes în Cierra! Slug salvat în NVS: '%s'\n", deviceSlug);
     blinkLedOnly(2, 100, 90);
-    sendPacketToHub("paired", lampState ? 1 : 0);
-    delay(25);
-    sendStateToHub();
+    sendPacketToHub("paired", lampState ? 1 : 0, 2);
+    delay(20);
+    sendStateToHub(1);
     return;
   }
 
@@ -164,31 +178,58 @@ void handleIncomingPacket(const CierraPacket& pkt) {
   }
 
   if (strcmp(pkt.event, "set") == 0) {
-    lampState = (pkt.value != 0);
+    bool targetState = (pkt.value != 0);
+    bool changed = (lampState != targetState);
+    lampState = targetState;
     applyLampOutputs(lampState);
-    Serial.printf("[LAMP] Comandă SET -> %s\n", lampState ? "ON (APRINS)" : "OFF (STINS)");
-    sendStateToHub();
+    if (changed) {
+      Serial.printf("[LAMP] Comandă SET -> %s\n", lampState ? "ON (APRINS)" : "OFF (STINS)");
+      sendStateToHub(2);
+    }
   } else if (strcmp(pkt.event, "toggle") == 0) {
     lampState = !lampState;
     applyLampOutputs(lampState);
     Serial.printf("[LAMP] Comandă TOGGLE -> %s\n", lampState ? "ON (APRINS)" : "OFF (STINS)");
-    sendStateToHub();
+    sendStateToHub(2);
   } else if (strcmp(pkt.event, "sync") == 0) {
-    sendStateToHub();
+    sendStateToHub(1);
   }
 }
 
-void pollBootButton() {
-  static uint32_t pressedSince = 0;
-  if (digitalRead(PIN_BOOT_BTN) == LOW) {
-    if (pressedSince == 0) {
-      pressedSince = millis();
-    } else if (millis() - pressedSince >= RESET_HOLD_MS) {
-      pressedSince = 0;
+void pollButtons() {
+  // 1. Buton BOOT integrat (GPIO9): apăsare scurtă = ON/OFF manual, apăsare lungă 3s = reset pairing
+  static uint32_t bootDownMs = 0;
+  static bool     bootLongHandled = false;
+  bool bootPressed = (digitalRead(PIN_BOOT_BTN) == LOW);
+  uint32_t now = millis();
+
+  if (bootPressed) {
+    if (bootDownMs == 0) {
+      bootDownMs = now;
+      bootLongHandled = false;
+    } else if (!bootLongHandled && (now - bootDownMs >= RESET_HOLD_MS)) {
+      bootLongHandled = true;
       resetPairingMode();
     }
-  } else {
-    pressedSince = 0;
+  } else if (bootDownMs != 0) {
+    uint32_t heldMs = now - bootDownMs;
+    bootDownMs = 0;
+    if (!bootLongHandled && heldMs >= BTN_DEBOUNCE_MS) {
+      toggleLampManual("BOOT");
+    }
+    bootLongHandled = false;
+  }
+
+  // 2. Buton fizic extern opțional pe D1 (GPIO1 -> GND, INPUT_PULLUP)
+  static bool     lastManState = HIGH;
+  static uint32_t lastManChangeMs = 0;
+  bool curMan = digitalRead(PIN_MANUAL_BTN);
+  if (curMan != lastManState && (now - lastManChangeMs >= BTN_DEBOUNCE_MS)) {
+    lastManChangeMs = now;
+    lastManState = curMan;
+    if (curMan == LOW) {
+      toggleLampManual("D1");
+    }
   }
 }
 
@@ -200,18 +241,19 @@ void pollSerialCommands() {
       lampState = true;
       applyLampOutputs(true);
       Serial.println("[LAMP] Manual Serial -> ON (APRINS)");
-      sendStateToHub();
+      sendStateToHub(2);
     } else if (c == '0') {
       lampState = false;
       applyLampOutputs(false);
       Serial.println("[LAMP] Manual Serial -> OFF (STINS)");
-      sendStateToHub();
+      sendStateToHub(2);
     } else if (c == 'r' || c == 'R') {
       resetPairingMode();
     } else if (c == 'a' || c == 'A') {
       sendAnnounceToHub();
     } else if (c == 's' || c == 'S') {
-      Serial.printf("[STATUS] MAC=%s | slug='%s' | paired=%s | state=%s | relayPin=D0(GPIO%d)\n",
+      Serial.printf("[STATUS] FW=%s | MAC=%s | slug='%s' | paired=%s | state=%s | relay=D0(GPIO%d)\n",
+                    FW_VERSION,
                     WiFi.macAddress().c_str(),
                     deviceSlug,
                     isPaired ? "DA" : "NU",
@@ -228,18 +270,18 @@ void setup() {
   pinMode(PIN_RELAY, OUTPUT);
   pinMode(PIN_LED, OUTPUT);
   pinMode(PIN_BOOT_BTN, INPUT_PULLUP);
+  pinMode(PIN_MANUAL_BTN, INPUT_PULLUP);
 
-  // Pornește întotdeauna cu releul OPRIT (fără testul intermitent)
+  // Pornește întotdeauna cu releul OPRIT
   lampState = false;
   applyLampOutputs(false);
 
   loadConfigFromNvs();
 
-  Serial.println("\n=== Cierra Smart Lamp Node (XIAO ESP32-C6) ===");
-  Serial.printf("[LAMP] Slug NVS: '%s' | Paired: %s | Releu: D0 (GPIO%d, Active-%s)\n",
+  Serial.printf("\n=== Cierra Smart Lamp Node v%s (XIAO ESP32-C6) ===\n", FW_VERSION);
+  Serial.printf("[LAMP] Slug NVS: '%s' | Paired: %s | Releu: D0 (GPIO%d, Active-%s) | Buton extern: D1\n",
                 deviceSlug, isPaired ? "DA" : "NU", PIN_RELAY, RELAY_ACTIVE_LOW ? "LOW" : "HIGH");
-  Serial.println("[LAMP] Comenzi Serial: 1=ON, 0=OFF, a=announce, r=reset pairing, s=status");
-  Serial.println("[LAMP] Ține butonul BOOT 3s pentru a reseta asocierea.");
+  Serial.println("[LAMP] Buton BOOT: scurt=ON/OFF, 3s=reset pairing | Serial: 1=ON, 0=OFF, a=announce, r=reset, s=status");
 
   // Activare antenă ceramică internă pe XIAO ESP32-C6
   pinMode(PIN_RF_PWR, OUTPUT);
@@ -269,13 +311,13 @@ void setup() {
   // Trimite anunț inițial la pornire ca aplicația Cierra să o vadă imediat la scanare
   sendAnnounceToHub();
   delay(20);
-  sendStateToHub();
+  sendStateToHub(1);
   lastAnnounceMs = millis();
 }
 
 void loop() {
   pollSerialCommands();
-  pollBootButton();
+  pollButtons();
 
   if (rxQueue) {
     CierraPacket pkt;

@@ -7,7 +7,10 @@ const state = {
   speakerOnline: false,
   devices: [],
   messages: [],
+  timers: [],
   musicStatus: null,
+  lastSearchResults: [],
+  hasGroqKey: false,
   pollTimer: null,
 };
 
@@ -25,7 +28,7 @@ function showToast(msg, isError = false) {
 async function api(path, options = {}) {
   const headers = { ...(options.headers || {}) };
   if (state.token) headers["Authorization"] = `Bearer ${state.token}`;
-  if (options.body && !(options.body instanceof FormData)) {
+  if (options.body && !(options.body instanceof FormData) && !(options.body instanceof Blob)) {
     headers["Content-Type"] = "application/json";
   }
   const resp = await fetch(path, { ...options, headers });
@@ -167,6 +170,7 @@ function renderSpeaker() {
   if (!sp) {
     $("topbar-sub").textContent = "Nicio boxă conectată — configurează din Boxă";
     $("linked-speaker-card").classList.add("hidden");
+    $("nav-ota-dot")?.classList.add("hidden");
     return;
   }
 
@@ -176,11 +180,113 @@ function renderSpeaker() {
   $("sp-name").textContent = sp.name;
   $("sp-uuid").textContent = sp.uuid;
   $("sp-ip").textContent = sp.cloud_connected ? `Cloud (${sp.ip || "WSS"})` : (sp.ip || "necunoscut");
-  $("sp-vol-slider").value = sp.volume;
-  $("sp-vol-label").textContent = `${sp.volume}%`;
+  const volSlider = $("sp-vol-slider");
+  if (document.activeElement !== volSlider) {
+    volSlider.value = sp.volume;
+    $("sp-vol-label").textContent = `${sp.volume}%`;
+  }
   const badge = $("sp-badge");
   badge.textContent = sp.cloud_connected ? "Online Cloud" : (state.speakerOnline ? "Online LAN" : "Offline");
   badge.classList.toggle("online", isOnline);
+
+  // Versiuni firmware S3 & Hub C6
+  const fwS3 = $("sp-fw-s3");
+  const fwC6 = $("sp-fw-c6");
+  if (fwS3) fwS3.textContent = sp.fw_version ? `v${sp.fw_version}` : "—";
+  if (fwC6) fwC6.textContent = sp.c6_fw_version ? `v${sp.c6_fw_version}` : (sp.c6_online ? "Online" : "—");
+
+  // Bannere update OTA disponibile (numai cu acordul utilizatorului!)
+  const otaBox = $("ota-update-box");
+  const otaDot = $("nav-ota-dot");
+  const fu = sp.firmware_update || {};
+  let hasUpdate = false;
+  if (otaBox) {
+    otaBox.innerHTML = "";
+    const entries = [
+      { key: "s3", title: "Boxa XIAO ESP32-S3", info: fu.s3 },
+      { key: "c6", title: "Hub IoT XIAO ESP32-C6", info: fu.c6 },
+    ];
+    for (const item of entries) {
+      if (item.info && item.info.update_available && item.info.has_binary) {
+        hasUpdate = true;
+        const card = document.createElement("div");
+        card.className = "ota-banner";
+        const tEl = document.createElement("div");
+        tEl.className = "ota-banner-title";
+        tEl.textContent = `⬆️ Update disponibil ${item.title}: v${item.info.latest}${item.info.installed ? ` (curent v${item.info.installed})` : ""}`;
+        card.appendChild(tEl);
+        if (item.info.notes) {
+          const nEl = document.createElement("div");
+          nEl.className = "ota-banner-notes";
+          nEl.textContent = item.info.notes;
+          card.appendChild(nEl);
+        }
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn primary compact";
+        btn.textContent = `Actualizează ${item.key.toUpperCase()} la v${item.info.latest}`;
+        btn.disabled = !sp.cloud_connected;
+        btn.addEventListener("click", () => triggerSpeakerOta(item.key, item.title, item.info.latest));
+        card.appendChild(btn);
+        otaBox.appendChild(card);
+      }
+    }
+    otaBox.classList.toggle("hidden", !hasUpdate);
+  }
+  if (otaDot) otaDot.classList.toggle("hidden", !hasUpdate);
+
+  // Bară progres live OTA
+  const progBox = $("ota-progress-box");
+  const st = sp.ota_status;
+  if (progBox) {
+    const showProg = Boolean(st && st.status && ["starting", "wifi_connecting", "downloading", "rebooting", "error"].includes(st.status));
+    progBox.classList.toggle("hidden", !showProg);
+    if (showProg) {
+      const label = st.msg || `OTA ${(st.target || "s3").toUpperCase()}: ${st.status}`;
+      $("ota-progress-label").textContent = st.status === "error" ? `⚠️ ${label}` : label;
+      $("ota-progress-pct").textContent = `${st.pct || 0}%`;
+      $("ota-bar-fill").style.width = `${st.pct || 0}%`;
+    }
+  }
+}
+
+function renderTimers() {
+  const bar = $("timers-bar");
+  if (!bar) return;
+  const list = state.timers || [];
+  if (!list.length) {
+    bar.classList.add("hidden");
+    bar.innerHTML = "";
+    return;
+  }
+  bar.classList.remove("hidden");
+  bar.innerHTML = "";
+  for (const t of list) {
+    const mins = Math.floor((t.remaining_sec || 0) / 60);
+    const secs = (t.remaining_sec || 0) % 60;
+    const remTxt = mins > 0 ? `${mins}m ${String(secs).padStart(2, "0")}s` : `${secs}s`;
+    const pill = document.createElement("span");
+    pill.className = "timer-pill";
+    const txt = document.createElement("span");
+    txt.textContent = `⏱ ${t.label} • ${remTxt}`;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.title = "Anulează timer";
+    btn.textContent = "✕";
+    btn.addEventListener("click", async () => {
+      try {
+        const res = await api(`/api/timers/${encodeURIComponent(t.id)}`, { method: "DELETE" });
+        state.timers = res.timers || [];
+        renderTimers();
+        showToast(`Timer anulat: ${t.label}`);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+    pill.appendChild(txt);
+    pill.appendChild(btn);
+    bar.appendChild(pill);
+  }
 }
 
 function renderDevices() {
@@ -271,16 +377,21 @@ function renderMusicStatus() {
   if (!active) return;
 
   const t = st.track;
-  const subLabel = st.queued ? "Pornește după răspunsul vocal..." : (st.paused ? "În pauză" : t.artist);
+  const hasQueue = Number(st.queue_len || 0) > 0;
+  const subLabel = st.queued
+    ? "Pornește după răspunsul vocal..."
+    : (st.paused ? "În pauză" : `${t.artist}${hasQueue ? ` • +${st.queue_len} în coadă` : ""}`);
   $("now-thumb").src = t.thumbnail || "";
   $("now-title").textContent = t.title;
   $("now-artist").textContent = st.queued ? subLabel : t.artist;
   $("now-toggle-btn").textContent = st.paused ? "▶" : "❚❚";
+  $("now-next-btn")?.classList.toggle("hidden", !hasQueue);
 
   $("mini-thumb").src = t.thumbnail || "";
   $("mini-title").textContent = t.title;
   $("mini-artist").textContent = subLabel;
   $("mini-toggle").textContent = st.paused ? "▶" : "❚❚";
+  $("mini-next")?.classList.toggle("hidden", !hasQueue);
 }
 
 // --- LIVE GROQ FREE MODELS ---
@@ -335,18 +446,21 @@ async function loadGroqModels(forceRefresh = false, showFeedback = false) {
 
 // --- DATA LOADING ---
 async function refreshAll() {
-  const [spRes, devRes, chatRes, setRes, musRes] = await Promise.all([
+  const [spRes, devRes, chatRes, setRes, musRes, timRes] = await Promise.all([
     api("/api/speakers"),
     api("/api/devices"),
     api("/api/chat/history"),
     api("/api/settings"),
     api("/api/music/status"),
+    api("/api/timers"),
   ]);
 
   state.speaker = spRes.speakers[0] || null;
   state.devices = devRes.devices || [];
   state.messages = chatRes.messages || [];
+  state.timers = timRes.timers || [];
   state.musicStatus = musRes.status;
+  state.hasGroqKey = Boolean(setRes.has_groq_key);
 
   $("groq-key-status").textContent = setRes.has_groq_key ? `(activă: ${setRes.groq_key_preview})` : "(neconfigurată)";
   $("set-tts-voice").value = setRes.tts_voice || "ro-RO-AlinaNeural";
@@ -370,6 +484,7 @@ async function refreshAll() {
 
   renderSpeaker();
   renderDevices();
+  renderTimers();
   renderChat();
   renderMusicStatus();
 
@@ -421,6 +536,10 @@ async function sendChatMessage(text) {
       state.speaker = res.speaker;
       renderSpeaker();
     }
+    if (res.timers) {
+      state.timers = res.timers;
+      renderTimers();
+    }
     if (res.music_status) {
       state.musicStatus = res.music_status;
       renderMusicStatus();
@@ -452,16 +571,22 @@ document.querySelectorAll("#quick-chips .chip").forEach((c) => {
   c.addEventListener("click", () => sendChatMessage(c.dataset.prompt));
 });
 
-// Browser speech recognition (ro-RO) if available on phone
+// Universal voice dictation: Groq Whisper (whisper-large-v3-turbo, works on iPhone + Android + Desktop) with Web Speech fallback
 const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-if (SpeechRec) {
+let mediaRec = null;
+let mediaChunks = [];
+let mediaStream = null;
+let mediaAutoStop = null;
+
+function startFallbackSpeechRec() {
+  if (!SpeechRec) {
+    showToast("Dictarea vocală necesită microfon pe HTTPS.", true);
+    return;
+  }
   const rec = new SpeechRec();
   rec.lang = "ro-RO";
   rec.interimResults = false;
-  $("mic-btn").addEventListener("click", () => {
-    $("mic-btn").classList.add("listening");
-    rec.start();
-  });
+  $("mic-btn").classList.add("listening");
   rec.onresult = (e) => {
     const transcript = e.results[0]?.[0]?.transcript || "";
     $("mic-btn").classList.remove("listening");
@@ -469,9 +594,87 @@ if (SpeechRec) {
   };
   rec.onerror = () => $("mic-btn").classList.remove("listening");
   rec.onend = () => $("mic-btn").classList.remove("listening");
-} else {
-  $("mic-btn").addEventListener("click", () => showToast("Dictarea vocală depinde de browser/HTTPS.", true));
+  rec.start();
 }
+
+async function stopWhisperRecording() {
+  if (mediaAutoStop) {
+    clearTimeout(mediaAutoStop);
+    mediaAutoStop = null;
+  }
+  if (mediaRec && mediaRec.state !== "inactive") {
+    mediaRec.stop();
+  }
+}
+
+$("mic-btn").addEventListener("click", async () => {
+  // Dacă deja înregistrează cu Groq Whisper -> oprește și trimite la transcriere
+  if (mediaRec && mediaRec.state === "recording") {
+    await stopWhisperRecording();
+    return;
+  }
+
+  const canWhisper = Boolean(
+    state.hasGroqKey &&
+    navigator.mediaDevices &&
+    navigator.mediaDevices.getUserMedia &&
+    typeof MediaRecorder !== "undefined"
+  );
+  if (!canWhisper) {
+    startFallbackSpeechRec();
+    return;
+  }
+
+  try {
+    mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+      ? "audio/webm;codecs=opus"
+      : (MediaRecorder.isTypeSupported("audio/webm") ? "audio/webm" : (MediaRecorder.isTypeSupported("audio/mp4") ? "audio/mp4" : ""));
+    mediaChunks = [];
+    mediaRec = mimeType ? new MediaRecorder(mediaStream, { mimeType }) : new MediaRecorder(mediaStream);
+    const ext = mimeType.includes("mp4") ? "m4a" : "webm";
+    const baseMime = mimeType ? mimeType.split(";")[0] : "audio/webm";
+
+    mediaRec.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) mediaChunks.push(ev.data);
+    };
+    mediaRec.onstop = async () => {
+      $("mic-btn").classList.remove("listening");
+      if (mediaStream) {
+        mediaStream.getTracks().forEach((t) => t.stop());
+        mediaStream = null;
+      }
+      const blob = new Blob(mediaChunks, { type: baseMime });
+      mediaChunks = [];
+      mediaRec = null;
+      if (blob.size < 512) return;
+
+      showToast("Transcriu comanda vocală (Whisper)...");
+      try {
+        const res = await api(`/api/chat/transcribe?filename=voice.${ext}`, {
+          method: "POST",
+          headers: { "Content-Type": baseMime },
+          body: blob,
+        });
+        const text = (res.text || "").trim();
+        if (text) {
+          sendChatMessage(text);
+        } else {
+          showToast("Nu am auzit nicio comandă.", true);
+        }
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    };
+
+    mediaRec.start();
+    $("mic-btn").classList.add("listening");
+    showToast("Ascult... apasă din nou pe microfon când termini.");
+    mediaAutoStop = setTimeout(() => stopWhisperRecording(), 20000);
+  } catch {
+    startFallbackSpeechRec();
+  }
+});
 
 // --- YOUTUBE MUSIC EVENTS ---
 async function searchMusic(query) {
@@ -482,12 +685,13 @@ async function searchMusic(query) {
   try {
     const res = await api(`/api/music/search?q=${encodeURIComponent(q)}`);
     const items = res.results || [];
+    state.lastSearchResults = items;
     if (!items.length) {
       $("music-results").innerHTML = `<div class="empty-state">Nu am găsit melodii pentru „${q}”.</div>`;
       return;
     }
     $("music-results").innerHTML = "";
-    for (const item of items) {
+    items.forEach((item, idx) => {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "track-row";
@@ -501,20 +705,26 @@ async function searchMusic(query) {
       `;
       btn.querySelector(".track-title").textContent = item.title;
       btn.querySelector(".track-sub").textContent = item.artist;
-      btn.addEventListener("click", () => playTrack(item));
+      btn.addEventListener("click", () => {
+        const upcoming = items.slice(idx + 1, idx + 8);
+        playTrack(item, upcoming);
+      });
       $("music-results").appendChild(btn);
-    }
+    });
   } catch (err) {
     $("music-results").innerHTML = `<div class="empty-state">${err.message}</div>`;
   }
 }
 
-async function playTrack(item) {
+async function playTrack(item, queue = []) {
   const errEl = $("music-error");
   if (errEl) { errEl.textContent = ""; errEl.classList.add("hidden"); }
   showToast(`Pornesc ${item.title} pe boxă...`);
   try {
-    const res = await api("/api/music/play", { method: "POST", body: JSON.stringify(item) });
+    const res = await api("/api/music/play", {
+      method: "POST",
+      body: JSON.stringify({ ...item, queue }),
+    });
     state.musicStatus = res.status;
     renderMusicStatus();
   } catch (err) {
@@ -522,6 +732,18 @@ async function playTrack(item) {
       errEl.textContent = `⚠️ ${err.message}`;
       errEl.classList.remove("hidden");
     }
+    showToast(err.message, true);
+  }
+}
+
+async function nextMusicTrack() {
+  showToast("Trec la următoarea piesă...");
+  try {
+    const res = await api("/api/music/next", { method: "POST" });
+    state.musicStatus = res.status;
+    renderMusicStatus();
+    if (res.track) showToast(`Redă: ${res.track.title}`);
+  } catch (err) {
     showToast(err.message, true);
   }
 }
@@ -546,6 +768,8 @@ $("music-search-form").addEventListener("submit", (e) => {
 document.querySelectorAll(".music-chip").forEach((c) => c.addEventListener("click", () => searchMusic(c.dataset.q)));
 $("now-toggle-btn").addEventListener("click", toggleMusicPause);
 $("mini-toggle").addEventListener("click", toggleMusicPause);
+$("now-next-btn")?.addEventListener("click", nextMusicTrack);
+$("mini-next")?.addEventListener("click", nextMusicTrack);
 $("now-stop-btn").addEventListener("click", stopMusic);
 $("mini-stop").addEventListener("click", stopMusic);
 
@@ -1063,6 +1287,7 @@ $("settings-form").addEventListener("submit", async (e) => {
   try {
     const res = await api("/api/settings", { method: "PUT", body: JSON.stringify(payload) });
     $("set-groq-key").value = "";
+    state.hasGroqKey = Boolean(res.has_groq_key);
     $("groq-key-status").textContent = res.has_groq_key ? `(activă: ${res.groq_key_preview})` : "(neconfigurată)";
     if (Array.isArray(res.models)) {
       renderGroqModels(res.models, res.groq_model, res.models_source, res.key_valid, res.models_error);
@@ -1079,7 +1304,91 @@ $("settings-form").addEventListener("submit", async (e) => {
   }
 });
 
-// --- BOOTSTRAP ---
+// --- OTA UPDATES (USER-APPROVED S3 & C6 HUB) ---
+async function triggerSpeakerOta(target, title, version) {
+  if (!state.speaker) return;
+  if (!confirm(`Instalezi update-ul v${version} pe ${title}? Placa va descărca firmware-ul și va reporni automat (~20 secunde).`)) {
+    return;
+  }
+  try {
+    const res = await api(`/api/speakers/${state.speaker.id}/ota`, {
+      method: "POST",
+      body: JSON.stringify({ target }),
+    });
+    if (res.speaker) {
+      state.speaker = res.speaker;
+      renderSpeaker();
+    }
+    showToast(`Actualizare ${target.toUpperCase()} v${version} pornită!`);
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+$("ota-upload-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const target = $("ota-up-target").value;
+  const version = $("ota-up-version").value.trim();
+  const notes = $("ota-up-notes").value.trim();
+  const fileInput = $("ota-up-file");
+  const file = fileInput.files && fileInput.files[0];
+  if (!file || !version) {
+    showToast("Alege un fișier .bin și introdu versiunea.", true);
+    return;
+  }
+  const btn = $("ota-up-submit");
+  btn.disabled = true;
+  btn.textContent = "Se încarcă .bin...";
+  try {
+    const qs = new URLSearchParams({ target, version, notes });
+    const res = await api(`/api/firmware/upload?${qs.toString()}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: file,
+    });
+    if (res.speaker) {
+      state.speaker = res.speaker;
+      renderSpeaker();
+    }
+    $("ota-upload-form").reset();
+    showToast(`Firmware ${target.toUpperCase()} v${res.release.version} publicat! Acum poți apăsa Actualizează.`);
+  } catch (err) {
+    showToast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Publică update OTA";
+  }
+});
+
+// --- BOOTSTRAP & LIVE POLLING SYNC ---
+async function pollLiveState() {
+  if (!state.token) return;
+  try {
+    const live = await api("/api/live/state");
+    if (live.music_status) {
+      state.musicStatus = live.music_status;
+      renderMusicStatus();
+    }
+    if (live.speaker) {
+      state.speaker = live.speaker;
+      if (live.speaker.cloud_connected) state.speakerOnline = true;
+      renderSpeaker();
+    }
+    if (Array.isArray(live.devices)) {
+      const prevSig = JSON.stringify(state.devices.map((d) => [d.id, d.state, d.name]));
+      const nextSig = JSON.stringify(live.devices.map((d) => [d.id, d.state, d.name]));
+      if (prevSig !== nextSig) {
+        state.devices = live.devices;
+        renderDevices();
+      }
+    }
+    if (Array.isArray(live.timers)) {
+      state.timers = live.timers;
+      renderTimers();
+    }
+  } catch {}
+}
+
 async function enterApp() {
   $("auth-view").classList.add("hidden");
   $("app-view").classList.remove("hidden");
@@ -1088,14 +1397,7 @@ async function enterApp() {
   await refreshAll();
 
   if (state.pollTimer) clearInterval(state.pollTimer);
-  state.pollTimer = setInterval(async () => {
-    if (!state.token) return;
-    try {
-      const mus = await api("/api/music/status");
-      state.musicStatus = mus.status;
-      renderMusicStatus();
-    } catch {}
-  }, 4000);
+  state.pollTimer = setInterval(pollLiveState, 3000);
 }
 
 (async function init() {

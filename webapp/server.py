@@ -13,7 +13,7 @@ from typing import Any
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -28,11 +28,14 @@ load_dotenv(BASE_DIR / ".env", override=False)
 import appwrite_store  # noqa: E402
 import cierra_bridge  # noqa: E402
 import database  # noqa: E402
+import firmware_service  # noqa: E402
 import groq_service  # noqa: E402
 import music_service  # noqa: E402
+import timer_service  # noqa: E402
 import tts_service  # noqa: E402
 
 database.init_db()
+cierra_bridge.audio_manager.set_track_resolver(music_service.resolve_audio_stream_url)
 
 app = FastAPI(title="Cierra Smart Speaker API", version="1.0.0")
 app.add_middleware(
@@ -108,6 +111,11 @@ class PlayMusicRequest(BaseModel):
     artist: str = ""
     duration: str = ""
     thumbnail: str = ""
+    queue: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class TriggerOtaRequest(BaseModel):
+    target: str = Field(pattern="^(s3|c6)$")
 
 
 class ChatSendRequest(BaseModel):
@@ -119,6 +127,22 @@ class SettingsUpdateRequest(BaseModel):
     groq_model: str | None = None
     tts_voice: str | None = None
     tts_enabled: bool | None = None
+
+
+def _enrich_speaker(sp: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not sp:
+        return None
+    out = dict(sp)
+    meta = cierra_bridge.ws_hub.get_live_meta(out.get("uuid"))
+    out["cloud_connected"] = meta["cloud_connected"]
+    out["c6_online"] = meta["c6_online"]
+    out["fw_version"] = meta["fw_version"]
+    out["c6_fw_version"] = meta["c6_fw_version"]
+    out["ota_status"] = meta["ota_status"]
+    out["firmware_update"] = firmware_service.build_update_summary(
+        meta["fw_version"], meta["c6_fw_version"]
+    )
+    return out
 
 
 # --- HEALTH & CLOUD WEBSOCKET BRIDGE (DOKPLOY) ---
@@ -175,6 +199,8 @@ async def ws_speaker_tunnel(websocket: WebSocket, speaker_uuid: str, claim: str 
             if msg.get("type") == "hello":
                 hello_ip = msg.get("ip") or client_ip
                 hello_vol = msg.get("volume")
+                hello_fw = str(msg.get("fw_version") or "").strip()
+                hello_c6_fw = str(msg.get("c6_fw_version") or "").strip()
                 cierra_bridge.ws_hub.update_meta(
                     clean_uuid,
                     ip=hello_ip,
@@ -182,12 +208,16 @@ async def ws_speaker_tunnel(websocket: WebSocket, speaker_uuid: str, claim: str 
                     c6_online=msg.get("c6_online"),
                     tts_mono=bool(msg.get("tts_mono", False)),
                     adpcm=bool(msg.get("adpcm", False)),
+                    fw_version=hello_fw or None,
+                    c6_fw_version=hello_c6_fw or None,
                 )
                 hello_claim = str(msg.get("claim_code") or "").strip()
+                just_claimed = False
                 if hello_claim:
                     claimed_sp = await _try_claim(hello_claim, ip_val=hello_ip, vol_val=hello_vol)
                     if claimed_sp:
                         sp = claimed_sp
+                        just_claimed = True
                         for dev in database.list_devices(sp["user_id"]):
                             try:
                                 await websocket.send_text(
@@ -196,23 +226,71 @@ async def ws_speaker_tunnel(websocket: WebSocket, speaker_uuid: str, claim: str 
                             except Exception:
                                 break
                 if sp:
-                    database.update_speaker_runtime(
+                    # Dacă boxa a fost repornită și are alt volum decât cel salvat în cont, sincronizăm volumul contului pe S3 (NVS)
+                    saved_vol = sp.get("volume")
+                    if (
+                        not just_claimed
+                        and saved_vol is not None
+                        and hello_vol is not None
+                        and int(saved_vol) != int(hello_vol)
+                    ):
+                        try:
+                            await websocket.send_text(
+                                json.dumps({"action": "volume", "val": int(saved_vol)}, separators=(",", ":"))
+                            )
+                        except Exception:
+                            pass
+                        sync_vol = int(saved_vol)
+                    else:
+                        sync_vol = hello_vol
+
+                    sp = database.update_speaker_runtime(
                         sp["id"],
                         ip=hello_ip or sp["ip"] or "cloud-ws",
-                        volume=hello_vol,
+                        volume=sync_vol,
                         last_seen=time.time(),
-                    )
+                    ) or sp
             elif msg.get("type") == "buf":
                 cierra_bridge.ws_hub.update_buffer_ms(clean_uuid, int(msg.get("ms", 0)))
+            elif msg.get("type") == "ota_status":
+                cierra_bridge.ws_hub.update_ota_status(
+                    clean_uuid,
+                    target=str(msg.get("target") or "s3"),
+                    status=str(msg.get("status") or ""),
+                    pct=int(msg.get("pct", 0) or 0),
+                    version=str(msg.get("version") or ""),
+                    msg=str(msg.get("msg") or ""),
+                )
             elif "ok" in msg:
                 cierra_bridge.ws_hub.notify_ack(clean_uuid, msg)
+                if msg.get("fw_version") or msg.get("c6_fw_version"):
+                    cierra_bridge.ws_hub.update_meta(
+                        clean_uuid,
+                        fw_version=str(msg.get("fw_version") or "") or None,
+                        c6_fw_version=str(msg.get("c6_fw_version") or "") or None,
+                        c6_online=msg.get("c6_online"),
+                    )
             elif msg.get("event"):
                 ev_name = str(msg.get("event") or "")
                 dev_slug = str(msg.get("device") or "")
                 ev_val = int(msg.get("val", 0) or 0)
                 ev_mac = str(msg.get("mac") or "").strip().upper()
-                cierra_bridge.ws_hub.update_meta(clean_uuid, c6_online=True)
+                ev_fw = str(msg.get("fw") or "").strip()
+                cierra_bridge.ws_hub.update_meta(
+                    clean_uuid,
+                    c6_online=True,
+                    c6_fw_version=ev_fw if (dev_slug == "c6" and ev_fw) else None,
+                )
 
+                if ev_name == "ota_status":
+                    cierra_bridge.ws_hub.update_ota_status(
+                        clean_uuid,
+                        target=str(msg.get("target") or "c6"),
+                        status=str(msg.get("status") or ""),
+                        pct=int(msg.get("pct", 0) or 0),
+                        version=str(msg.get("version") or ""),
+                        msg=str(msg.get("msg") or ""),
+                    )
                 if ev_name in ("announce", "paired") or (ev_name == "state" and ev_mac):
                     cierra_bridge.ws_hub.record_discovered_node(
                         clean_uuid, ev_mac, dev_slug or "lampa", ev_val, ev_name
@@ -287,9 +365,7 @@ async def api_discover_speakers(user: dict[str, Any] = Depends(require_user)):
 
 @app.get("/api/speakers")
 def api_list_speakers(user: dict[str, Any] = Depends(require_user)):
-    speakers = database.list_speakers(user["id"])
-    for sp in speakers:
-        sp["cloud_connected"] = cierra_bridge.ws_hub.is_connected(sp["uuid"])
+    speakers = [_enrich_speaker(sp) for sp in database.list_speakers(user["id"])]
     return {"speakers": speakers}
 
 
@@ -369,7 +445,7 @@ async def api_ping_speaker(speaker_id: str, user: dict[str, Any] = Depends(requi
         )
 
     if speaker:
-        speaker["cloud_connected"] = cierra_bridge.ws_hub.is_connected(speaker["uuid"])
+        speaker = _enrich_speaker(speaker)
     return {"online": bool(res.get("ack")), "ack": res.get("ack"), "speaker": speaker}
 
 
@@ -515,9 +591,12 @@ def api_toggle_device(device_id: str, body: ToggleDeviceRequest, user: dict[str,
     new_state = (1 if body.state else 0) if body.state is not None else (0 if dev["state"] else 1)
     updated = database.update_device(user["id"], device_id, state=new_state)
     speaker = database.get_primary_speaker(user["id"])
+    relay_payload: dict[str, Any] = {"action": "relay", "device": dev["slug"], "state": new_state}
+    if dev.get("mac_address"):
+        relay_payload["mac"] = str(dev["mac_address"]).strip().upper()
     cmd = cierra_bridge.send_speaker_command(
         speaker,
-        {"action": "relay", "device": dev["slug"], "state": new_state},
+        relay_payload,
         wait_ack=True,
     )
     return {"device": updated, "sent": cmd["sent"], "ack": cmd.get("ack")}
@@ -567,8 +646,18 @@ async def api_music_play(body: PlayMusicRequest, user: dict[str, Any] = Depends(
         resolved["stream_url"],
         track,
         http_headers=resolved.get("http_headers"),
+        queue=body.queue if body.queue else None,
     )
     return {"ok": True, "status": cierra_bridge.audio_manager.get_status()}
+
+
+@app.post("/api/music/next")
+async def api_music_next(user: dict[str, Any] = Depends(require_user)):
+    speaker = database.get_primary_speaker(user["id"])
+    nxt = await asyncio.to_thread(cierra_bridge.audio_manager.play_next, speaker)
+    if not nxt:
+        raise HTTPException(status_code=404, detail="Nu mai există piese în coada de redare.")
+    return {"ok": True, "track": nxt, "status": cierra_bridge.audio_manager.get_status()}
 
 
 @app.post("/api/music/pause")
@@ -646,15 +735,14 @@ async def api_chat_send(body: ChatSendRequest, user: dict[str, Any] = Depends(re
             deferred_music["stream_url"],
             deferred_music["track"],
             http_headers=deferred_music.get("http_headers"),
+            queue=deferred_music.get("queue"),
         )
 
     user_msg = database.add_chat_message(user["id"], "user", body.message)
     assistant_msg = database.add_chat_message(
         user["id"], "assistant", reply_text, actions=actions, tts_clip_id=tts_clip_id
     )
-    updated_speaker = database.get_primary_speaker(user["id"])
-    if updated_speaker:
-        updated_speaker["cloud_connected"] = cierra_bridge.ws_hub.is_connected(updated_speaker["uuid"])
+    updated_speaker = _enrich_speaker(database.get_primary_speaker(user["id"]))
     return {
         "user_message": user_msg,
         "assistant_message": assistant_msg,
@@ -664,8 +752,164 @@ async def api_chat_send(body: ChatSendRequest, user: dict[str, Any] = Depends(re
         "tts_error": tts_error,
         "devices": database.list_devices(user["id"]),
         "speaker": updated_speaker,
+        "timers": timer_service.timer_manager.list_for_user(user["id"]),
         "music_status": cierra_bridge.audio_manager.get_status(),
     }
+
+
+@app.post("/api/chat/transcribe")
+async def api_chat_transcribe(
+    request: Request,
+    filename: str = Query(default="voice.webm"),
+    user: dict[str, Any] = Depends(require_user),
+):
+    settings = database.get_user_settings(user["id"])
+    raw_audio = await request.body()
+    content_type = request.headers.get("content-type", "audio/webm").split(";")[0].strip() or "audio/webm"
+    try:
+        text = await groq_service.transcribe_audio_groq(
+            settings.get("groq_api_key", ""),
+            raw_audio,
+            filename=filename,
+            content_type=content_type,
+            language="ro",
+        )
+    except groq_service.GroqApiError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    return {"text": text}
+
+
+# --- TIMERS & SCHEDULED ACTIONS ---
+@app.get("/api/timers")
+def api_list_timers(user: dict[str, Any] = Depends(require_user)):
+    return {"timers": timer_service.timer_manager.list_for_user(user["id"])}
+
+
+@app.delete("/api/timers/{timer_id}")
+def api_cancel_timer(timer_id: str, user: dict[str, Any] = Depends(require_user)):
+    cancelled = timer_service.timer_manager.cancel(user["id"], timer_id)
+    if not cancelled:
+        raise HTTPException(status_code=404, detail="Timerul nu a fost găsit.")
+    return {"ok": True, "cancelled": cancelled, "timers": timer_service.timer_manager.list_for_user(user["id"])}
+
+
+# --- LIVE POLLING SYNC (MUSIC + SPEAKER + OTA + DEVICES + TIMERS) ---
+@app.get("/api/live/state")
+def api_live_state(user: dict[str, Any] = Depends(require_user)):
+    sp = _enrich_speaker(database.get_primary_speaker(user["id"]))
+    return {
+        "music_status": cierra_bridge.audio_manager.get_status(),
+        "speaker": sp,
+        "devices": database.list_devices(user["id"]),
+        "timers": timer_service.timer_manager.list_for_user(user["id"]),
+    }
+
+
+# --- OVER-THE-AIR (OTA) FIRMWARE UPDATES FOR XIAO S3 & C6 HUB ---
+@app.get("/api/firmware/status")
+def api_firmware_status(user: dict[str, Any] = Depends(require_user)):
+    sp = _enrich_speaker(database.get_primary_speaker(user["id"]))
+    s3_fw = sp["fw_version"] if sp else ""
+    c6_fw = sp["c6_fw_version"] if sp else ""
+    return {
+        "updates": firmware_service.build_update_summary(s3_fw, c6_fw),
+        "ota_status": sp.get("ota_status") if sp else None,
+    }
+
+
+@app.post("/api/firmware/upload")
+async def api_firmware_upload(
+    request: Request,
+    target: str = Query(pattern="^(s3|c6)$"),
+    version: str = Query(min_length=1, max_length=32),
+    notes: str = Query(default="", max_length=300),
+    user: dict[str, Any] = Depends(require_user),
+):
+    raw_bin = await request.body()
+    try:
+        saved = firmware_service.save_uploaded_firmware(target, version, raw_bin, notes=notes)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    sp = _enrich_speaker(database.get_primary_speaker(user["id"]))
+    return {
+        "ok": True,
+        "release": saved,
+        "speaker": sp,
+    }
+
+
+@app.post("/api/speakers/{speaker_id}/ota")
+async def api_trigger_speaker_ota(
+    speaker_id: str,
+    body: TriggerOtaRequest,
+    request: Request,
+    user: dict[str, Any] = Depends(require_user),
+):
+    speaker = database.get_speaker(user["id"], speaker_id)
+    if not speaker:
+        raise HTTPException(status_code=404, detail="Boxa nu a fost găsită.")
+    if not cierra_bridge.ws_hub.is_connected(speaker["uuid"]):
+        raise HTTPException(
+            status_code=400,
+            detail="Boxa Cierra trebuie să fie conectată online (Cloud WebSocket) pentru actualizare OTA.",
+        )
+
+    rel = firmware_service.get_release(body.target)
+    if not rel:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Nu există niciun fișier firmware publicat pentru {body.target.upper()}.",
+        )
+
+    token = firmware_service.create_download_token(body.target, ttl_sec=600.0)
+    proto = request.headers.get("x-forwarded-proto") or request.url.scheme or "https"
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc
+    download_url = f"{proto}://{host}/api/firmware/download/{body.target}?token={token}"
+
+    cierra_bridge.audio_manager.stop()
+    cierra_bridge.ws_hub.update_ota_status(
+        speaker["uuid"],
+        target=body.target,
+        status="starting",
+        pct=2,
+        version=rel["version"],
+        msg=f"Se trimite comanda de actualizare {body.target.upper()} v{rel['version']}...",
+    )
+    cmd = await asyncio.to_thread(
+        cierra_bridge.send_speaker_command,
+        speaker,
+        {
+            "action": "ota_update",
+            "target": body.target,
+            "url": download_url,
+            "version": rel["version"],
+            "sha256": rel["sha256"],
+        },
+        wait_ack=True,
+        timeout=2.0,
+    )
+    if not cmd.get("sent"):
+        raise HTTPException(status_code=502, detail="Nu am putut trimite comanda OTA către boxă.")
+    return {
+        "ok": True,
+        "target": body.target,
+        "version": rel["version"],
+        "speaker": _enrich_speaker(speaker),
+    }
+
+
+@app.get("/api/firmware/download/{target}")
+def api_download_firmware(target: str, token: str = Query(default="")):
+    if not firmware_service.validate_download_token(target, token):
+        raise HTTPException(status_code=403, detail="Token OTA invalid sau expirat.")
+    rel = firmware_service.get_release(target)
+    if not rel or not Path(rel["path"]).is_file():
+        raise HTTPException(status_code=404, detail="Fișierul firmware nu a fost găsit.")
+    return FileResponse(
+        path=rel["path"],
+        media_type="application/octet-stream",
+        filename=f"cierra_{target}_{rel['version']}.bin",
+    )
 
 
 @app.get("/api/tts/{clip_id}")

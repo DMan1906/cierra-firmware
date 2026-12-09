@@ -7,4 +7,5 @@ edge-tts>=7.0.0
 yt-dlp[default]>=2025.11.12
 ytmusicapi>=1.9.0
 paho-mqtt>=2.1.0
+python-multipart>=0.0.9
 imageio-ffmpeg>=0.5.0; sys_platform == "win32"
